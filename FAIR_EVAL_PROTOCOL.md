@@ -86,3 +86,21 @@
     predictions.jsonl
   ref_persona.png                 # Fixed 形象平台必填（首帧清晰正脸）
 ```
+
+---
+
+## 四、我方参照系统完整 5 组件架构（`GPT-Live` 优化版全双工 Infra）与模块化 API 对齐规范
+
+为了确保所有评测同事清晰掌握「我方端到端系统由哪几个组件构成」以及「测模块化闭源视频 API（如 Beyond Presence）时必须带上哪些前端组件」，下表锁定我方最新 `Openva-Dialogue-GPT-Live` 优化版全双工 Infra 的完整 **5 组件闭环**（4 个核心必选 + 1 个可选实时音色克隆）：
+
+| # | 组件名称 | 具体模块（`GPT-Live` 优化版 Infra） | 作用与关键规格 |
+|---|---|---|---|
+| **1** | **全双工语音大脑** | **原生 S2S 主档：`GPT-Live`**（或同级 `QwenAudio / qwen3-omni-flash`）；<br>**单卡级联兼容档**：`Paraformer ASR + qwen3.6-flash LLM + VoxCPM2 TTS` | 异步 WebSocket 双向实时音频对话，原生 S2S 一步替代传统 ASR→LLM→TTS 串行等待 |
+| **2** | **全双工状态机与门控（Infra 调度核）** | **`pipecat_dystream/gpt_live/`**：`Silero VAD` + `OutputSpeechGate` + 四态 FSM（`listen / respond_start / respond_continue / bargein_drain`）+ `RealizationBlockPacer` + 麦克风软压缩稳压（`_level_user_mic_hop`） | 精准控制话轮切换、亚秒级平滑打断（0 回声误触、无残音泄漏）、首包热抢占 |
+| **3** | **零样本流式音色克隆（可选）** | **`MeanVC 2`**（`voice_cloner.py`，位于 `OutputSpeechGate` 与 `RealizationBlockPacer` 之间；级联档由 `VoxCPM2` 原生完成） | `120 ms` / 2 步实时变声，支持任意参考音色克隆，打断时 `O(1)` 瞬时清缓存 |
+| **4** | **角色门控双流动作主干** | **`DyStream` + `RGLA`（`step_001500.pt`）** | 因果流式动作生成；在 `audio_other_proj` 挂载 rank-8 残差低秩适配器（仅 `12,288` 参数），说话态严格旁路、倾听态随用户语音自然反馈 |
+| **5** | **高清神经渲染 + 低延迟锁步推流** | **`HD-LIA`（`step_120200.pt`）+ 静态 CUDA Graph 复用 & 滑动窗口缓存 + `SmallWebRTC UDP`**（`AVSyncTimeline` 160 ms 音画对齐 + `h264_nvenc`） | 单卡 `1×RTX 4090 ≤12 GB` 稳态 25 FPS 实时并发渲染，推理 0 超分开销 |
+
+### 闭源系统前端组件对齐规则（实测必守）
+1. **全栈闭源商业系统**（`Nuance Labs`、`Tavus CVI`、`Anam`、`HeyGen Interactive`）：平台已内置「语音大脑 + 打断状态机 + 视频渲染」，**直接按官方原生全栈端到端实测**，与我方完整 5 组件全栈直接公平对打。
+2. **模块化纯视频闭源 API**（`Beyond Presence (Genesis)` 等，表中标 `⋆`）：平台仅提供视频渲染，不含组件 ①②③；实测端到端指标（`E2E Resp.`、`Voice ID`、`WER`、`Barge-In`、`AMC-452`）时，**必须挂载与我方完全一致的前端语音与状态机组件**（原生 S2S 档：`GPT-Live / Qwen-Omni-Realtime` + 可选 `MeanVC 2` + 同一 `Silero VAD / 四态 FSM`；或级联档：`Paraformer + qwen3.6-flash + VoxCPM2`），并在 `run_manifest.json` 的 `frontend_profile` 字段中如实注明 `"native_s2s"` 或 `"cascaded"`。
