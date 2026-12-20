@@ -60,7 +60,7 @@ def get_audio2face_fea_other(self, audio, prev_audio, n):
 ## 4. 对公平评测（开源 + 闭源）的统一提醒
 
 1. **禁止喂入削波/异常增益音频**：主动倾听测试须使用冻结的 `listen_user_126s_16k.wav`（`RMS = 0.0498 / -26.1 dBFS`）；闭源平台经虚拟麦克风注入时，**严禁系统混音器二次加增益导致削波**。
-2. **预处理透明声明**：任何系统若启用稳压/AGC/降噪（含我方 `v1` 或 `v2.1`），必须在 `run_manifest.json` 的 `frontend_components` 中如实声明，且**仅作用于输入侧前端、严禁修改冻结测试题本身**。
+2. **预处理透明声明**：任何系统若启用稳压/AGC/降噪（含我方 `v1` 或 `v2.1`），必须在 `run_manifest.json` 的 `audio_leveling_frontend` 字段中如实声明（如 `"v2.1_slow_linear"`），且**仅作用于输入侧前端、严禁修改冻结测试题本身**。
 3. **本地一键诊断命令**：
    ```bash
    python3 scripts/adaptive_mic_leveler.py --analyze <path_to_wav>

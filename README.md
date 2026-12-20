@@ -1,109 +1,74 @@
-# Closed-Source Commercial Avatar Fair Evaluation Kit (v1.0)
+# Fair Avatar Evaluation Kit (v1.1) — 拿来即部署开跑总入口
 
-> **Public, zero-login benchmark kit** for apples-to-apples evaluation of closed-source commercial real-time conversational avatar platforms (**Nuance Labs**, **Tavus CVI**, **Beyond Presence**, **Anam**, **HeyGen Interactive**) against our single-GPU real-time full-duplex system (`1×RTX 4090 ≤12 GB`) and open-source baselines.
+> **公开免登录统一评测包**：涵盖论文 **Table 1（11 列）/ Table 2（10 列）/ Table 3（11 列）** 的逐列评测定义、可测性总矩阵、冻结题库、硬门控验收脚本，同时支持：
+> 1. **5 家闭源商用实时数字人**：`Nuance Labs`、`Tavus CVI`、`Beyond Presence (*)`、`Anam`、`HeyGen LiveAvatar`
+> 2. **3 个重型开源模型 100% 数值无损复现**：`AptAvatar (14B)`、`TaoMate-R1 / MiniMax-H3`、`Vidu S3-Avatar (Pro w4a8)`
+> 3. **我方参照单卡实时全双工架构（`GPT-Live` 优化版 5 组件 Infra）** 与主动倾听稳压指南
 
 ---
 
-## 1. One-Line Pull (Works Anywhere — Zero Login Required)
+## 0. 两条不可动摇的铁律
 
-### Tier-1 Core Pack (Recommended First Run — ~19 MB)
-Includes all scripts, frozen manifests, `portrait_main.png`, 5 listening faces (`p1–p5`), reference voice, `F2F Core-30`, `126s` active-listening speech, and `180s` long-horizon speech:
+1. **100% 公平对比**：题库由 `manifests/SHA256SUMS.txt` 冻结，严禁换题/挑题/跳过失败样本；严禁提前私自裁脸（统一头部 `1.6×` ROI 裁切由评测脚本对所有方法一致执行）；模块化纯视频 API（`Beyond Presence *`）端到端必须挂同一套前端；`StreamEval` 只跑冻结真人 `Human-55`；`AMC-452` 仅喂原始音频严禁喂文本。
+2. **100% 数值无损复现别人方法**：严禁降低官方分辨率、减少去噪步数、关闭 CFG 或私加有损量化。显存受限时仅允许 **100% 位级无损方案**（逐块 CPU Offload / 阶段解耦 / 跨卡或跨机 TCP 流水线并行），并在 Table 2 如实标注 `N/A (offload/PP)` 与原生显存 OOM 门槛。
+
+---
+
+## 1. 拿到直接部署开跑（3 步极速上手）
+
+### Step 1：拉取本仓库与冻结题库（任意机器免登录）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/main/scripts/pull_eval_kit.sh | bash -s -- --tier core --dest ./closed_eval_workspace
+git clone https://github.com/XinchengSun/closed-avatar-eval-kit.git
+cd closed-avatar-eval-kit
+
+# 1) 快速试跑包（~19 MB: 含 F2F Core-30 + 5x126s + 180s + 全部脚本与清单，不含 StreamEval Human-55）
+bash scripts/pull_eval_kit.sh --tier core --dest ./eval_ws
+
+# 2) 完整视觉包（~151 MB，推荐直接拉此档！包含完整 F2F-100 + StreamEval Human-55 全部 239 素材）
+bash scripts/pull_eval_kit.sh --tier full --dest ./eval_ws
 ```
 
-### Tier-2 Full Pack (~151 MB)
-Adds full `F2F-100` (all 100 WAVs) + frozen `StreamEval Human-55` (55 photorealistic human cases, 239 portrait & audio assets):
+### Step 2：按你负责的赛道直读对应手册
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/main/scripts/pull_eval_kit.sh | bash -s -- --tier full --dest ./closed_eval_workspace
-```
-
----
-
-## 2. Direct Release v1.0 Downloads (Zero Login)
-
-| Bundle | Contents | Download |
-|---|---|---|
-| **Scripts + All Frozen Manifests** (~876 KB) | 5 scripts, `README.md`, `FAIR_EVAL_PROTOCOL.md`, F2F-100 / Core-30, StreamEval Human-55, AMC-452 manifests + `SHA256SUMS.txt` | [closed_eval_scripts_and_manifests.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/closed_eval_scripts_and_manifests.tar.gz) |
-| **Tier-1 Core Stimuli Pack** (~18.3 MB) | `portrait_main.png`, `five_faces/p1..p5.png`, `ref_voice_zh_5s_16k.wav`, `F2F Core-30`, `listen_user_126s_16k.wav`, `long_180s_zh_16k.wav` | [stimuli_core_pack.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_core_pack.tar.gz) |
-| **F2F-100 Full Audio Pack** (~48.7 MB) | All 100 frozen 16 kHz PCM WAVs (`F2F001.wav` – `F2F100.wav`) | [stimuli_f2f_full100.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_f2f_full100.tar.gz) |
-| **StreamEval Human-55 Pack** (~82.9 MB) | Exact 55 frozen photorealistic human cases (25 speaking + 30 listening, zero anime/animals; 239 files) | [stimuli_streameval_human55.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_streameval_human55.tar.gz) |
-
-> **AMC-452 (Audio MultiChallenge, 452 sessions)**: Pull raw audio directly from official HuggingFace dataset [`ScaleAI/audiomc`](https://huggingface.co/datasets/ScaleAI/audiomc) aligned with `manifests/amc_452_manifest.jsonl` (strictly raw audio input — no oracle transcripts).
-
----
-
-## 3. Reference 5-Component Full-Duplex Stack (`GPT-Live` Optimized Infra) & Modular API Parity
-
-Our single-GPU real-time full-duplex reference system (`Openva-Dialogue-GPT-Live` optimized infra) combines **5 tightly integrated components (4 core + 1 optional streaming voice cloner)**:
-
-| # | Component | Exact Module (`GPT-Live` Optimized Infra) | Role & Verified Spec |
-|---|---|---|---|
-| **1** | **Full-Duplex Speech Brain** | **Native S2S Profile**: `GPT-Live` (or `QwenAudio / qwen3-omni-flash`)<br>**Cascaded Profile**: `Paraformer ASR + qwen3.6-flash LLM + VoxCPM2 TTS` | Bidirectional streaming audio dialogue over async WebSocket (replaces serial ASR→LLM→TTS wait in Native S2S mode) |
-| **2** | **Full-Duplex FSM & Gating (Infra Core)** | `pipecat_dystream/gpt_live/`: `Silero VAD` + `OutputSpeechGate` + 4-state FSM (`listen / respond_start / respond_continue / bargein_drain`) + `RealizationBlockPacer` + mic soft-limiter | Turn-taking control, sub-second graceful barge-in (0 echo self-trigger, zero leaked tail), hot first-packet preemption |
-| **3** | **Zero-Shot Streaming Voice Cloning (Optional)** | `MeanVC 2` (`voice_cloner.py`, placed between `OutputSpeechGate` and `RealizationBlockPacer`; handled natively by `VoxCPM2` in cascaded mode) | `120 ms` / 2-step real-time voice conversion with `O(1)` cache reset on barge-in |
-| **4** | **Role-Gated Dyadic Motion Backbone** | `DyStream` + `RGLA` (`step_001500.pt`, rank-8 adapter on `audio_other_proj`, 12,288 params) | Frame-causal streaming motion; speaking bypassed bit-identically, active listening reacts naturally to live user audio |
-| **5** | **HD Neural Renderer & Lock-Step Streaming** | `HD-LIA` (`step_120200.pt`) + static CUDA Graph replay & sliding-window cache + `SmallWebRTC UDP` (`AVSyncTimeline` 160 ms alignment + `h264_nvenc`) | Steady 25 FPS real-time full-stack on single consumer `1×RTX 4090 ≤12 GB`, zero online SR overhead |
-
-### How to Pair Closed-Source Platforms Fairly
-- **Full-Stack Commercial Platforms** (`Nuance Labs`, `Tavus CVI`, `Anam`, `HeyGen Interactive`): Test their native end-to-end stack directly against our 5-component stack.
-- **Modular Speech-to-Video APIs** (`Beyond Presence (Genesis)`, marked `⋆`): Because the platform provides video rendering only (no Components #1–#3), **you MUST attach the exact same frontend speech & duplex-FSM stack** (`GPT-Live / Qwen-Omni-Realtime [+ MeanVC 2] + Silero VAD/4-state FSM`, or `Paraformer + qwen3.6-flash + VoxCPM2`) and declare `"frontend_profile": "native_s2s"` or `"cascaded"` in `run_manifest.json`.
-
----
-
-## 4. Target Closed-Source Commercial Systems
-
-| `system_id` | Commercial Platform | Avatar Mode | Pipeline Type | Fair Configuration Rule |
-|---|---|---:|---|---|
-| `nuance` | **Nuance Labs (Nora / Emma)** | `Fixed` | Full-stack (`S`) | Official default persona; save clear frontal frame as `ref_persona.png` |
-| `tavus` | **Tavus CVI** | `Fixed` | Full-stack (`S`) | Official default CVI persona; save clear frontal frame as `ref_persona.png` |
-| `beyond` | **Beyond Presence (Genesis)** | `Custom` | Modular video API (`*`) | Upload `portrait_main.png` / `p1..p5.png`; attach identical frontend Components #1–#3 above |
-| `anam` | **Anam (Cara-4.1)** | `Custom` | Full-stack (`S`) | Upload `portrait_main.png` / `p1..p5.png` (declare `fixed` in `run_manifest.json` if tier-restricted) |
-| `heygen` | **HeyGen Interactive** | `Custom` | Full-stack (`S`) | Upload `portrait_main.png` / `p1..p5.png`; disable non-default beauty/blur filters |
-
----
-
-## 5. Exact Three-Table Metric Matrix
-
-- **Table 1 (Quality, Lip-Sync, Dual-Modal ID, StreamEval, Blind Perceptual)**:
-  - `Sync-C ↑`, `Sync-D ↓`, `Face ID ↑` on **F2F-100** (scored after **Unified DyStream 1.6× Head-ROI `512×512`** zero-stretch crop — never pre-crop manually!)
-  - `Voice ID ↑`, `WER (%) ↓` (**strictly excluding mid-utterance user-interrupted turns**)
-  - `StreamEval (Quality / Stability / A–V Sync)` strictly on frozen **Human-55** subset
-  - `Blind Perceptual (Clarity / Nat., 1–10)` via double-blind 5x Gemini Ultra judge on `F2F001 / F2F004 / F2F007`
-- **Table 2 (Latency, Throughput, Cost)**:
-  - Warm `Render TTFF (s) ↓`, `Chunk (s) ↓`, `E2E Resp. (s) ↓` (TTFA from utterance end + first media boundary), `Deliv. FPS ↑` (steady-state WebRTC decoded FPS); `Model FPS` & `Peak VRAM` marked `N/A` for undisclosed cloud servers
-- **Table 3 (Full-Duplex Active Listening, Barge-In, Dialogue, 180s Stability)**:
-  - `Active Listening (5×126s)`: `VLM Nat. (1–5)` on 100% active windows `[10–24, 23–37, 102–116s]` + Double-Blind `Blind Nat. / Blind Stab. (1–10)` on 26s continuous active speech `[10–30s] + [104–110s]`
-  - `Barge-In (1s / 2s / 5s)`: `Stop Lat. (ms) ↓`, `Resp. Lat. (s) ↓`, `Succ. (%) / Echo`
-  - `AMC-452 (Audio)`: `ARS / Micro-Rubric (%)` with strictly raw audio input
-  - `Long-Horizon (180s)`: `ΔFace ID (first 30s vs last 30s)`, `A/V Drift (ms)`, `Stalls (>200ms)`
-
-Full Chinese/English rulebook: [`FAIR_EVAL_PROTOCOL.md`](FAIR_EVAL_PROTOCOL.md).
-
----
-
-## 6. Key Engineering Guides & Live Demo Video
-
-| Resource | Purpose |
+| 你要跑什么？ | 必读文档（零歧义操作手册） |
 |---|---|
-| **[`docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md`](docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md)** | Actionable API endpoints, Audio-Passthrough / Echo / LITE vs Full-Duplex parity mapping, PCM formats, and exact 2025–2026 dollar budgets for all 5 commercial platforms (**Anam**, **Beyond Presence**, **Tavus CVI**, **HeyGen LiveAvatar**, **Nuance Labs**) |
-| **[`docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md`](docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md)** | Empirical 2×2 microphone leveling (`稳压`) ablation reminder, exact `WrapedWav2Vec` root-cause proof, and verified `v2.1 SlowSpeechLinearLeveler` benchmark (-20% to -50% `high_level` RMSE vs v1) |
-| **[`scripts/adaptive_mic_leveler.py`](scripts/adaptive_mic_leveler.py)** | Zero-lookahead streaming causal `SlowSpeechLinearLeveler` (`v2.1`: DC tracker + speech-aware slow linear EMA + `0.45` emergency soft guard, `<0.05 ms` CPU/hop) + acoustic diagnostic CLI |
-| **[`media/gpt_live_duplex_leveling_demo.mp4`](media/gpt_live_duplex_leveling_demo.mp4)** | Live `1:24` screen recording (`OpenVA-Dialogue · GPT-Live` WebRTC UDP + MacBook Air Built-in Mic with soft-limiting: zero lip bleed even at `-9.3 dBFS` peaks) |
+| **先看懂三张表每一列怎么测、能不能测** | **[`docs/THREE_TABLES_EXACT_BENCHMARK_SPEC.md`](docs/THREE_TABLES_EXACT_BENCHMARK_SPEC.md)** *(权威总规：Table 1/2/3 全 32 列定义 + 全系统可测性矩阵 + 输入输出精确命名)* |
+| **部署并无损跑 3 个重型开源模型** (`AptAvatar 14B` / `TaoMate-R1` / `Vidu S3 Pro`) | **[`docs/HEAVY_MODELS_LOSSLESS_DEPLOY_RUNBOOK.md`](docs/HEAVY_MODELS_LOSSLESS_DEPLOY_RUNBOOK.md)** *(真实单组件权重大小 + 1×/2×24–48GB GPU 逐层 Offload / 两阶段解耦 / 多机 TCP 流水线实操)* |
+| **对接并测评 5 家闭源商用平台** (`Anam` / `Beyond Presence` / `Tavus` / `HeyGen` / `Nuance`) | **[`docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md`](docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md)** *(REST/WebRTC 接口、Audio Passthrough/Echo/LITE 模式、16k/24k PCM 规范、2025–2026 精确美元预算)* |
+| **了解我方 5 组件 `GPT-Live` 全双工架构与模块化对齐规则** | **[`FAIR_EVAL_PROTOCOL.md`](FAIR_EVAL_PROTOCOL.md)** |
+| **主动倾听麦克风稳压实证提醒、根因与 `v2.1` 升级脚本 + 实录视频** | **[`docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md`](docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md)** · [`scripts/adaptive_mic_leveler.py`](scripts/adaptive_mic_leveler.py) · [`media/gpt_live_duplex_leveling_demo.mp4`](media/gpt_live_duplex_leveling_demo.mp4) |
+
+### Step 3：初始化目录 → 跑完推理 → 硬门控质检打包回传
+
+```bash
+# 例 A：闭源商用平台（如 anam，先跑 Core 档）
+python3 scripts/capture_closed_api_template.py \
+  --system anam --avatar-mode custom --tier core --kit-dir ./eval_ws --out-dir ./submissions/anam --init-only
+# 1) 编辑 ./submissions/anam/run_manifest.json 填完所有真实参数（删掉 FILL_ME）
+# 2) 采集 MP4 + telemetry JSON 后一键硬门控质检并打包回传：
+bash scripts/pack_submission.sh ./submissions/anam ./eval_ws closed_full core
+
+# 例 B：开源重型无损模型（如 aptavatar_14b / taomate_r1 / vidu_s3_pro）
+python3 scripts/capture_closed_api_template.py \
+  --system aptavatar_14b --avatar-mode custom --execution-mode block_cpu_offload_lossless \
+  --tier full --kit-dir ./eval_ws --out-dir ./submissions/aptavatar_14b --init-only
+# 1) 编辑 run_manifest.json 填完上游 commit SHA / 官方步数 / 分辨率
+# 2) 跑完 100% 无损推理后一键硬门控质检并打包回传：
+bash scripts/pack_submission.sh ./submissions/aptavatar_14b ./eval_ws open_heavy_lossless full
+```
 
 ---
 
-## 7. Quick Workflow
+## 2. Direct Release v1.0 冻结题库直链（免登录）
 
-```bash
-# 1. Initialize standardized submission directory
-python3 scripts/capture_closed_api_template.py \
-  --system tavus --avatar-mode fixed --kit-dir . --out-dir ./submissions/tavus --init-only
+> **⚠️ 版本提醒**：下方 Release `v1.0` 压缩包存放**永久冻结的原始音视频素材与清单**；请优先使用 `bash scripts/pull_eval_kit.sh` 自动拉取（它会自动用 `main` 分支最新的 **`v1.1` 文档与硬门控脚本** 覆盖旧版 `v1.0` 脚本）。若手动下载压缩包，**务必运行本 git 仓库 `main` 分支下的 `scripts/`**！
 
-# 2. Capture native MP4s + millisecond telemetry JSONs (see FAIR_EVAL_PROTOCOL.md)
+| Bundle | 内容 | 下载 |
+|---|---|---|
+| **Scripts + All Frozen Manifests** (~876 KB) | 全部冻结 JSON/JSONL 清单 + `SHA256SUMS.txt` | [closed_eval_scripts_and_manifests.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/closed_eval_scripts_and_manifests.tar.gz) |
+| **Tier-1 Core Stimuli Pack** (~18.3 MB) | `portrait_main.png`, `five_faces/p1..p5.png`, `ref_voice_zh_5s_16k.wav`, `F2F Core-30`, `listen_user_126s_16k.wav`, `long_180s_zh_16k.wav` | [stimuli_core_pack.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_core_pack.tar.gz) |
+| **F2F-100 Full Audio Pack** (~48.7 MB) | 全部 100 条冻结 16 kHz PCM WAV (`F2F001.wav` – `F2F100.wav`) | [stimuli_f2f_full100.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_f2f_full100.tar.gz) |
+| **StreamEval Human-55 Pack** (~82.9 MB) | 精确 55 条真人写实题（25 说话 + 30 倾听，0 动漫/动物，239 文件） | [stimuli_streameval_human55.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_streameval_human55.tar.gz) |
 
-# 3. Run hard-gate QC validator + secret scan + pack for handback
-bash scripts/pack_submission.sh ./submissions/tavus .
-```
+> **AMC-452（Audio MultiChallenge, 452 会话）**：从官方 HuggingFace [`ScaleAI/audiomc`](https://huggingface.co/datasets/ScaleAI/audiomc) 拉取原始音频并与 `manifests/amc_452_manifest.jsonl` 对齐（**严禁喂入文本转录**）。

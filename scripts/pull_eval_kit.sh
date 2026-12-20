@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# One-Command Puller for Closed-Source Avatar Fair Eval Kit (v1.0)
-# - External machines (anywhere, ZERO login): pulls directly from GitHub Release v1.0
-# - Inside Qizhi cluster (auto-detected GPFS): zero-copy local extract
+# One-Command Puller for Fair Avatar Evaluation Kit (v1.1)
+# - Pulls frozen stimuli bundles from GitHub Release v1.0 (or Qizhi GPFS zero-copy)
+# - ALWAYS overlays latest v1.1 docs/ & scripts/ from GitHub main (FAILS LOUDLY on error!)
+# - Strictly verifies frozen manifest SHA-256 checksums (NO silent swallow!)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/main/scripts/pull_eval_kit.sh | bash -s -- --tier core --dest ./closed_eval_workspace
+#   curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/main/scripts/pull_eval_kit.sh | bash -s -- --tier core --dest ./eval_ws
+#   curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/main/scripts/pull_eval_kit.sh | bash -s -- --tier full --dest ./eval_ws
 # ==============================================================================
 set -euo pipefail
 
-DEST="./closed_eval_workspace"
+DEST="./eval_ws"
 TIER="core"
 BASE_URL="${EVAL_KIT_BASE_URL:-https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0}"
+RAW_MAIN="${EVAL_KIT_RAW_MAIN:-https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/main}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,14 +27,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$DEST"
+mkdir -p "$DEST/docs" "$DEST/scripts"
 DEST_ABS="$(cd "$DEST" && pwd -P)"
 echo "[INFO] Workspace: $DEST_ABS | Tier: $TIER"
 
 GPFS_SITE="/inspire/ssd/project/video-generation/public/sunxincheng/study/closed_avatar_eval_kit_20261220/site"
 if [[ -d "$GPFS_SITE/bundles" ]]; then
   echo "[MODE] Qizhi GPFS detected! Fast local extract..."
-  cp -f "$GPFS_SITE/docs/FAIR_EVAL_PROTOCOL.md" "$DEST_ABS/"
   tar -xzf "$GPFS_SITE/bundles/closed_eval_scripts_and_manifests.tar.gz" -C "$DEST_ABS"
   tar -xzf "$GPFS_SITE/bundles/stimuli_core_pack.tar.gz" -C "$DEST_ABS"
   if [[ "$TIER" == "full" ]]; then
@@ -39,6 +41,11 @@ if [[ -d "$GPFS_SITE/bundles" ]]; then
     [[ -f "$GPFS_SITE/bundles/stimuli_streameval_human55.tar.gz" ]] && tar -xzf "$GPFS_SITE/bundles/stimuli_streameval_human55.tar.gz" -C "$DEST_ABS"
     ln -sfn /inspire/qb-ilm2/project/video-generation/public/sunxincheng/tpami_eval_outputs/full_bench/amc_452_audio_pack_v1 "$DEST_ABS/stimuli/amc_452_audio_pack_v1"
   fi
+  for f in README.md FAIR_EVAL_PROTOCOL.md; do
+    [[ -f "$GPFS_SITE/$f" ]] && cp -f "$GPFS_SITE/$f" "$DEST_ABS/$f"
+  done
+  [[ -d "$GPFS_SITE/docs" ]] && cp -rf "$GPFS_SITE/docs/"* "$DEST_ABS/docs/"
+  [[ -d "$GPFS_SITE/scripts" ]] && cp -rf "$GPFS_SITE/scripts/"* "$DEST_ABS/scripts/"
 else
   echo "[MODE] Public HTTPS download from $BASE_URL ..."
   fetch_tar() {
@@ -54,16 +61,41 @@ else
     fetch_tar "stimuli_f2f_full100.tar.gz"
     fetch_tar "stimuli_streameval_human55.tar.gz"
   fi
+  echo "[SYNC] Overlaying latest v1.1 docs & scripts from main (strict mode)..."
+  for rel in \
+    README.md \
+    FAIR_EVAL_PROTOCOL.md \
+    docs/THREE_TABLES_EXACT_BENCHMARK_SPEC.md \
+    docs/HEAVY_MODELS_LOSSLESS_DEPLOY_RUNBOOK.md \
+    docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md \
+    docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md \
+    scripts/capture_closed_api_template.py \
+    scripts/verify_submission.py \
+    scripts/score_closed_submission.py \
+    scripts/pack_submission.sh \
+    scripts/adaptive_mic_leveler.py \
+    scripts/prepare_amc_452.py; do
+    curl -fsSL --retry 3 "$RAW_MAIN/$rel" -o "$DEST_ABS/$rel"
+  done
+  chmod +x "$DEST_ABS/scripts/"*.sh
 fi
 
-if [[ -f "$DEST_ABS/manifests/SHA256SUMS.txt" ]]; then
-  echo "[CHECK] Verifying frozen manifest SHA-256 checksums..."
-  (cd "$DEST_ABS" && (sha256sum -c manifests/SHA256SUMS.txt --ignore-missing 2>/dev/null || shasum -a 256 -c manifests/SHA256SUMS.txt 2>/dev/null || true))
-fi
+echo "[CHECK] Verifying frozen manifest SHA-256 checksums (strict)..."
+(
+  cd "$DEST_ABS"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c manifests/SHA256SUMS.txt
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c manifests/SHA256SUMS.txt
+  else
+    echo "[ERROR] Neither sha256sum nor shasum found to verify frozen manifests." >&2
+    exit 1
+  fi
+)
 
 echo ""
-echo "[OK] Closed-Source Avatar Fair Eval Kit ready at: $DEST_ABS"
-echo "Next steps:"
-echo "  1. Read:   $DEST_ABS/FAIR_EVAL_PROTOCOL.md"
-echo "  2. Init:   python3 $DEST_ABS/scripts/capture_closed_api_template.py --system tavus --avatar-mode fixed --kit-dir $DEST_ABS --out-dir $DEST_ABS/submissions/tavus --init-only"
-echo "  3. Verify: bash $DEST_ABS/scripts/pack_submission.sh $DEST_ABS/submissions/tavus $DEST_ABS"
+echo "[OK] Fair Avatar Evaluation Kit (v1.1) ready at: $DEST_ABS"
+echo "Read first:"
+echo "  1. $DEST_ABS/docs/THREE_TABLES_EXACT_BENCHMARK_SPEC.md   (3 tables column-by-column spec & eligibility)"
+echo "  2. $DEST_ABS/docs/HEAVY_MODELS_LOSSLESS_DEPLOY_RUNBOOK.md (AptAvatar 14B / TaoMate-R1 / Vidu S3 Pro lossless deploy)"
+echo "  3. $DEST_ABS/docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md  (5 commercial APIs + realistic budgets)"

@@ -1,48 +1,66 @@
 #!/usr/bin/env python3
 """
-Unified Closed-Source Commercial Avatar Capture & Telemetry Harness (v1.0)
-==========================================================================
-Provides standardized timing hooks, directory creation, and JSON telemetry logging
-for Table 2 (Render TTFF, Chunk, E2E Resp., Deliv. FPS) and Table 3 (Barge-In Stop/Resp
-Latency, Echo Self-Trigger, 180s Frame PTS & Stalls > 200ms).
+Unified Avatar Capture, Lossless Attestation & Telemetry Harness (v1.1)
+=======================================================================
+Supports BOTH:
+  - 5 Closed-Source Commercial Systems: nuance, tavus, beyond, anam, heygen
+  - 3 Rescued Heavy Open-Source Models: aptavatar_14b, taomate_r1, vidu_s3_pro (plus custom_open)
 
-Plug your platform's WebRTC/SDK client into `CommercialAvatarClient` below and run:
+Provides standardized timing hooks, directory creation, lossless-reproduction
+attestation, and JSON telemetry logging for Table 2 (Render TTFF, Chunk, E2E Resp.,
+Deliv. FPS) and Table 3 (Barge-In Stop/Resp Latency, Echo Self-Trigger, 180s Frame PTS
+& Stalls > 200ms).
+
+Usage:
+  # Closed-source commercial system
   python3 scripts/capture_closed_api_template.py \
-    --system tavus --avatar-mode fixed --kit-dir . --out-dir ./submissions/tavus --tier core
+    --system anam --avatar-mode custom --tier core --kit-dir ./eval_ws --out-dir ./submissions/anam --init-only
+
+  # Rescued heavy open-source model (lossless offload / pipeline-parallel)
+  python3 scripts/capture_closed_api_template.py \
+    --system aptavatar_14b --avatar-mode custom --execution-mode block_cpu_offload_lossless \
+    --tier core --kit-dir ./eval_ws --out-dir ./submissions/aptavatar_14b --init-only
 """
 from __future__ import annotations
 
 import argparse
 import json
 import statistics
+import sys
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+CLOSED_SYSTEMS = {"nuance", "tavus", "beyond", "anam", "heygen"}
+OPEN_HEAVY_SYSTEMS = {"aptavatar_14b", "taomate_r1", "vidu_s3_pro", "custom_open"}
+ALL_SYSTEMS = sorted(CLOSED_SYSTEMS | OPEN_HEAVY_SYSTEMS)
 
 
 @dataclass
 class TurnTelemetry:
     case_id: str
-    task: str
+    task: str  # "f2f_passthrough" | "e2e_conv" | "streameval" | "listening_126s" | "barge_in" | "long_180s"
     system_id: str
     t_request_sent_ms: float
     t_utterance_end_ms: float
     t_first_audio_ms: float | None = None
     t_first_video_ms: float | None = None
-    t_first_media_boundary_ms: float | None = None
+    t_first_media_boundary_ms: float | None = None   # max(t_first_audio_ms, t_first_video_ms) when synced
     chunk_s: float | None = None
-    frame_pts_ms: list[float] = field(default_factory=list)
+    frame_pts_ms: list[float] = field(default_factory=list)  # wall-clock receiver timestamps of unique decoded frames
+    av_drift_ms: float | None = None
     # Barge-in fields (only for task == "barge_in")
     bargein_delay_s: float | None = None
-    t_interrupt_sent_ms: float | None = None
-    t_assistant_stop_ms: float | None = None
-    t_next_reply_first_audio_ms: float | None = None
+    t_interrupt_sent_ms: float | None = None            # When user's interrupting speech STARTS
+    t_interrupt_utterance_end_ms: float | None = None   # When user's interrupting speech ENDS (required for resp_lat_s)
+    t_assistant_stop_ms: float | None = None            # When assistant's old speech STOPS
+    t_next_reply_first_audio_ms: float | None = None    # When assistant's NEW reply first audio arrives
     graceful: bool | None = None
     echo_self_trigger_count: int = 0
     notes: str = ""
 
-    def summarize(self) -> dict[str, Any]:
+    def summarize(self, include_pts: bool = False) -> dict[str, Any]:
         e2e_ttfa_s = (
             round((self.t_first_audio_ms - self.t_utterance_end_ms) / 1000.0, 4)
             if self.t_first_audio_ms is not None
@@ -53,12 +71,16 @@ class TurnTelemetry:
             if self.t_first_video_ms is not None
             else None
         )
+        first_media_ms = self.t_first_media_boundary_ms
+        if first_media_ms is None and self.t_first_audio_ms is not None and self.t_first_video_ms is not None:
+            first_media_ms = max(self.t_first_audio_ms, self.t_first_video_ms)
         first_media_s = (
-            round((self.t_first_media_boundary_ms - self.t_utterance_end_ms) / 1000.0, 4)
-            if self.t_first_media_boundary_ms is not None
+            round((first_media_ms - self.t_utterance_end_ms) / 1000.0, 4)
+            if first_media_ms is not None
             else None
         )
         deliv_fps = None
+        span_s = 0.0
         stalls_gt_200ms = 0
         if len(self.frame_pts_ms) >= 2:
             span_s = (self.frame_pts_ms[-1] - self.frame_pts_ms[0]) / 1000.0
@@ -71,12 +93,13 @@ class TurnTelemetry:
             if (self.t_assistant_stop_ms is not None and self.t_interrupt_sent_ms is not None)
             else None
         )
-        bargein_resp_s = (
-            round((self.t_next_reply_first_audio_ms - self.t_interrupt_sent_ms) / 1000.0, 4)
-            if (self.t_next_reply_first_audio_ms is not None and self.t_interrupt_sent_ms is not None)
+        # Resp. Lat. MUST be measured from the END of user's interrupting utterance
+        resp_lat_s = (
+            round((self.t_next_reply_first_audio_ms - self.t_interrupt_utterance_end_ms) / 1000.0, 4)
+            if (self.t_next_reply_first_audio_ms is not None and self.t_interrupt_utterance_end_ms is not None)
             else None
         )
-        return {
+        out: dict[str, Any] = {
             "case_id": self.case_id,
             "task": self.task,
             "system_id": self.system_id,
@@ -85,87 +108,200 @@ class TurnTelemetry:
             "e2e_resp_ttfa_s": e2e_ttfa_s,
             "first_media_boundary_s": first_media_s,
             "deliv_fps": deliv_fps,
+            "span_s": round(span_s, 3),
+            "av_drift_ms": self.av_drift_ms,
             "stalls_gt_200ms": stalls_gt_200ms,
             "n_frames": len(self.frame_pts_ms),
             "bargein_delay_s": self.bargein_delay_s,
             "stop_lat_ms": stop_lat_ms,
-            "bargein_resp_lat_s": bargein_resp_s,
+            "resp_lat_s": resp_lat_s,
             "graceful": self.graceful,
             "echo_self_trigger_count": self.echo_self_trigger_count,
             "notes": self.notes,
         }
+        if include_pts or self.task == "long_180s":
+            out["frame_pts_ms"] = self.frame_pts_ms
+        return out
+
+
+def write_bargein_report(out_path: Path, trials: list[TurnTelemetry]) -> dict[str, Any]:
+    """Write standardized barge_in/barge_in_report.json matching verify_submission.py & score_closed_submission.py."""
+    rows = [t.summarize(include_pts=False) for t in trials]
+    stops = [r["stop_lat_ms"] for r in rows if r.get("stop_lat_ms") is not None]
+    resps = [r["resp_lat_s"] for r in rows if r.get("resp_lat_s") is not None]
+    succs = [1 if r.get("graceful") else 0 for r in rows if r.get("graceful") is not None]
+    echo_total = sum(int(r.get("echo_self_trigger_count") or 0) for r in rows)
+    payload = {
+        "schema_version": "barge_in_report/1.1",
+        "trials": rows,
+        "summary": {
+            "n_trials": len(rows),
+            "stop_lat_ms_mean": round(statistics.mean(stops), 2) if stops else None,
+            "resp_lat_s_mean": round(statistics.mean(resps), 3) if resps else None,
+            "success_rate_pct": round(100.0 * sum(succs) / len(succs), 1) if succs else None,
+            "echo_self_trigger_total": echo_total,
+        },
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return payload
 
 
 class CommercialAvatarClient:
-    """Subclass this adapter for nuance / tavus / beyond / anam / heygen."""
+    """Subclass this adapter for nuance / tavus / beyond / anam / heygen (or open heavy runners)."""
 
     def __init__(self, system_id: str, avatar_mode: str):
         self.system_id = system_id
         self.avatar_mode = avatar_mode
 
     def warmup(self, ref_image: Path | None) -> None:
-        """Connect WebRTC/API session and run 1 warmup turn (excluded from TTFF/E2E stats)."""
-        raise NotImplementedError("Implement WebRTC/API warmup for your commercial platform.")
+        """Connect WebRTC/API session (or load GPU model) and run 1 warmup turn (excluded from TTFF/E2E)."""
+        raise NotImplementedError
 
     def run_speaking_case(self, case_id: str, wav_16k: Path, ref_image: Path | None, out_mp4: Path) -> TurnTelemetry:
-        """Feed wav_16k (or text/audio prompt per platform) and record native MP4 + TurnTelemetry."""
-        raise NotImplementedError("Implement speaking capture -> MP4 + TurnTelemetry.")
+        """Feed wav_16k (Passthrough/Echo/LITE or open A2V) and record native MP4 + TurnTelemetry."""
+        raise NotImplementedError
+
+    def run_e2e_conv_case(self, case_id: str, user_wav_16k: Path, out_mp4: Path) -> tuple[TurnTelemetry, str, bool]:
+        """Full-stack conversation turn for Voice ID, WER (vs platform LLM text), and E2E Resp.
+        Returns (TurnTelemetry, assistant_llm_text, was_interrupted).
+        """
+        raise NotImplementedError
+
+    def run_streameval_case(self, case_id: str, scenario: str, portrait: Path, audio_wavs: list[Path], out_mp4: Path) -> TurnTelemetry:
+        """Run one StreamEval Human-55 case (avatar_performance or conversational_avatar)."""
+        raise NotImplementedError
 
     def run_listening_case(self, face_id: str, user_wav_126s: Path, ref_image: Path | None, out_mp4: Path) -> TurnTelemetry:
-        """Stream 126s user speech while avatar listens; mux time-aligned user audio into out_mp4."""
-        raise NotImplementedError("Implement active-listening capture -> 126s MP4 + TurnTelemetry.")
+        """Stream 126s user speech with locked silent-listener prompt; trim warmup so video t=0 aligns with WAV t=0."""
+        raise NotImplementedError
 
-    def run_bargein_case(self, delay_s: float, out_mp4: Path) -> TurnTelemetry:
-        """Trigger user speech interruption at delay_s (1.0 / 2.0 / 5.0s) into assistant turn."""
-        raise NotImplementedError("Implement barge-in capture -> MP4 + TurnTelemetry.")
+    def run_bargein_case(self, delay_s: float, interrupt_wav_3s: Path, out_mp4: Path) -> TurnTelemetry:
+        """Inject standardized 3.0s interruption audio at delay_s (1.0 / 2.0 / 5.0s) into assistant monologue."""
+        raise NotImplementedError
+
+    def run_long_180s_case(self, wav_180s: Path, ref_image: Path | None, out_mp4: Path) -> TurnTelemetry:
+        """Generate 180s speaking video and log unique decoded frame_pts_ms for stalls > 200ms."""
+        raise NotImplementedError
+
+    def run_amc_case(self, session_row: dict[str, Any], wav_dir: Path, out_wav: Path) -> dict[str, Any]:
+        """Run one AMC-452 multi-turn raw-audio-only session (NEVER feed user_transcript!)."""
+        raise NotImplementedError
 
 
-def init_submission_skeleton(out_dir: Path, system_id: str, avatar_mode: str, plan_cost: str) -> None:
-    for sub in [
+def init_submission_skeleton(
+    out_dir: Path,
+    system_id: str,
+    avatar_mode: str,
+    plan_cost: str,
+    execution_mode: str,
+    tier: str,
+    force_manifest: bool = False,
+) -> None:
+    is_open_heavy = system_id in OPEN_HEAVY_SYSTEMS
+    subdirs = [
         "f2f_100/telemetry",
         "streameval_human55/telemetry",
         "listening_5x126s/telemetry",
-        "barge_in",
         "long_180s",
-        "amc_452",
-    ]:
+    ]
+    if not is_open_heavy:
+        subdirs.extend(["e2e_conv/telemetry", "barge_in", "amc_452"])
+    for sub in subdirs:
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    if is_open_heavy:
+        default_frontend_profile = "renderer_only_open_source"
+        default_frontend_components = "N/A (renderer-only open baseline)"
+    elif system_id == "beyond":
+        default_frontend_profile = "REQUIRED_FOR_MODULAR_API: set to native_s2s or cascaded"
+        default_frontend_components = (
+            "GPT-Live (or QwenAudio) + pipecat_dystream/gpt_live 4-state FSM + optional MeanVC2 "
+            "(or Paraformer+qwen3.6-flash+VoxCPM2)"
+        )
+    else:
+        default_frontend_profile = "full_stack_closed"
+        default_frontend_components = "N/A (platform native full-stack)"
+
     manifest = {
-        "schema_version": "closed_avatar_submission/1.0",
+        "schema_version": "avatar_fair_submission/1.1",
         "system_id": system_id,
+        "eval_scope": (
+            "open_heavy_lossless"
+            if is_open_heavy
+            else ("closed_modular" if system_id == "beyond" else "closed_full")
+        ),
+        "tier": tier,
         "avatar_mode": avatar_mode,
+        "streameval_portrait_mode": "per_case_55_portraits | single_avatar_quota_fallback",
+        "language_mode": "zh_primary_en_streameval_amc | en_only_platform",
+        "execution_mode": execution_mode,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sdk_or_api_version": "FILL_ME",
-        "pricing_usd_per_min": plan_cost,
-        "frontend_profile": "native_s2s | cascaded | full_stack_closed",
-        "frontend_components": "GPT-Live (or QwenAudio) + pipecat_dystream/gpt_live 4-state FSM + optional MeanVC2 (or Paraformer+qwen3.6-flash+VoxCPM2)",
-        "modular_stack_note": "Required for modular video APIs (e.g. beyond): must match our exact frontend Components #1-#3.",
+        "pricing_usd_per_min": "0 (self-hosted GPU)" if is_open_heavy else plan_cost,
+        "frontend_profile": default_frontend_profile,
+        "frontend_components": default_frontend_components,
+        "audio_leveling_frontend": "none | v1_hop_rms | v2.1_slow_linear (NEVER modify frozen benchmark WAVs)",
+        "lossless_reproduction_attestation": {
+            "repo_url_and_commit_sha": "N/A (closed API)" if not is_open_heavy else "FILL_ME",
+            "checkpoint_variant": "cloud_api" if not is_open_heavy else "official_bf16 | official_w4a8 | official_fp8",
+            "resolution_native": "FILL_ME (e.g. 720p / 768p / 1080p)",
+            "denoising_steps_official": "cloud_api" if not is_open_heavy else "FILL_ME",
+            "cfg_scale_official": "official_default",
+            "non_official_degradation": False,
+            "table2_native_vram_note": (
+                "Cloud API (server VRAM undisclosed)"
+                if not is_open_heavy
+                else "FILL_ME (e.g. Native 2x48GB OOM; ran lossless block offload for Table 1 & 3)"
+            ),
+        },
+        "failed_cases": [],
         "fair_eval_rules_acked": True,
     }
     mp = out_dir / "run_manifest.json"
-    if not mp.exists():
+    if mp.exists() and not force_manifest:
+        print(f"[WARN] {mp} already exists; keeping existing file (pass --force-manifest to overwrite).", file=sys.stderr)
+    else:
         mp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[INIT] Submission skeleton ready at {out_dir}")
+        print(f"[INIT] Submission skeleton ready at {out_dir} (eval_scope={manifest['eval_scope']}, tier={tier})")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Closed-Source Commercial Avatar Capture & Telemetry Harness")
-    ap.add_argument("--system", required=True, choices=["nuance", "tavus", "beyond", "anam", "heygen"])
+    ap = argparse.ArgumentParser(description="Unified Avatar Fair Evaluation Capture & Telemetry Harness (v1.1)")
+    ap.add_argument("--system", required=True, choices=ALL_SYSTEMS)
     ap.add_argument("--avatar-mode", required=True, choices=["fixed", "custom"])
-    ap.add_argument("--kit-dir", type=Path, default=Path("."))
+    ap.add_argument(
+        "--execution-mode",
+        default="cloud_api",
+        choices=[
+            "cloud_api",
+            "native_multi_gpu",
+            "block_cpu_offload_lossless",
+            "two_stage_pipeline_lossless",
+            "tcp_pipeline_parallel_lossless",
+        ],
+    )
+    ap.add_argument("--kit-dir", type=Path, default=Path("./eval_ws"))
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--tier", choices=["core", "full"], default="core")
     ap.add_argument("--plan-cost", default="TBD")
-    ap.add_argument("--init-only", action="store_true", help="Create clean standardized submission directory & manifest only")
+    ap.add_argument("--force-manifest", action="store_true", help="Overwrite existing run_manifest.json")
+    ap.add_argument("--init-only", action="store_true", help="Create standardized submission directory & manifest only")
     args = ap.parse_args()
 
-    init_submission_skeleton(args.out_dir, args.system, args.avatar_mode, args.plan_cost)
+    exec_mode = args.execution_mode
+    if args.system in OPEN_HEAVY_SYSTEMS and exec_mode == "cloud_api":
+        exec_mode = "block_cpu_offload_lossless"
+
+    init_submission_skeleton(
+        args.out_dir, args.system, args.avatar_mode, args.plan_cost, exec_mode, args.tier, force_manifest=args.force_manifest
+    )
     if args.init_only:
-        print("[OK] Skeleton created. Fill SDK adapter in CommercialAvatarClient or drop captured MP4s + telemetry JSONs.")
+        print("[OK] Skeleton created. Fill placeholders in run_manifest.json before running verify_submission.py.")
         return
 
     print("[INFO] Ready to iterate frozen manifests from", args.kit_dir)
-    print("       Implement CommercialAvatarClient methods for", args.system, "and re-run without --init-only.")
+    print("       Subclass CommercialAvatarClient for", args.system, "and re-run without --init-only.")
 
 
 if __name__ == "__main__":

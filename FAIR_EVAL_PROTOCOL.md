@@ -1,6 +1,7 @@
-# 闭源商用实时数字人公平评测规范与题库手册（Closed-Source Avatar Fair Eval Protocol v1.0）
+# 实时对话数字人公平评测规范与 5 组件参照架构（Fair Eval Protocol v1.1）
 
-> **目标**：让所有协作成员在**完全统一、不可篡改的冻结题库与公平口径**下，对 5 个闭源商用实时对话数字人系统完成采集、质检与回传，确保结果可直接与开源基线及我方单卡实时系统进行严格苹果对苹果（apples-to-apples）对比。
+> **目标**：让所有协作成员在**完全统一、不可篡改的冻结题库与公平口径**下，对 **5 家闭源商用平台**及 **3 个重型开源模型（100% 无损复现）**完成采集、质检与回传。
+> **逐列精确公式、可测性矩阵、边界兜底规则与硬门控参数**请以主规范 [`docs/THREE_TABLES_EXACT_BENCHMARK_SPEC.md`](docs/THREE_TABLES_EXACT_BENCHMARK_SPEC.md) 为准。
 
 ---
 
@@ -12,7 +13,7 @@
 | `tavus` | **Tavus CVI** | `Fixed` | 全栈闭源 (`S`) | 使用官方默认 CVI 形象，保存首帧正脸 `ref_persona.png` |
 | `beyond` | **Beyond Presence (Genesis)** | `Custom` | 模块化视频 API (`*`) | 上传冻结参考图 `portrait_main.png` / `p1..p5.png`；ASR–LLM–TTS 端到端链路严格对齐我方同栈（`qwen3-omni-flash` 或统一 TTS 输入） |
 | `anam` | **Anam (Cara-4.1)** | `Custom` | 全栈闭源 (`S`) | 上传冻结参考图 `portrait_main.png` / `p1..p5.png`（若账号仅限预设形象须在 `run_manifest.json` 如实标注 `avatar_mode="fixed"`） |
-| `heygen` | **HeyGen Interactive** | `Custom` | 全栈闭源 (`S`) | 上传冻结参考图 `portrait_main.png` / `p1..p5.png`，关闭非默认美颜/降噪滤镜 |
+| `heygen` | **HeyGen LiveAvatar** | `Custom` | 全栈闭源 (`S`) | 上传冻结参考图 `portrait_main.png` / `p1..p5.png`，关闭非默认美颜/降噪滤镜（LITE 24 kHz 测口型，FULL 测全栈对话） |
 
 ---
 
@@ -26,7 +27,7 @@
 | `Face ID` | ↑ | `F2F-100` | 同上统一头部 ROI，InsightFace `buffalo_l` ArcFace @ 2 FPS 计算生成帧与参考人像（`Custom` 用 `portrait_main.png`；`Fixed` 用 `ref_persona.png`）余弦相似度 |
 | `Voice ID` | ↑ | `F2F-100` / 实时对话 | WavLM-Base-Plus-SV 计算生成语音与参考音色（或同会话首句自一致性）余弦相似度 |
 | `WER (%)` | ↓ | `F2F-100` | SenseVoiceSmall / Whisper 识别生成音频并与参考文本比对；**硬规则：严格剔除用户中途打断（interrupted）的回合** |
-| `StreamEval (Quality / Stability / A–V Sync)` | ↑ / ↑ / ↑ | **冻结 `StreamEval (Human-55)`** | **仅评 55 条真人写实子集（25 说话 + 30 倾听，彻底剔除动漫/动物非真人题）**，走官方 `qwen3.8-max-0902` + `qwen3-vl-plus` 双裁判 |
+| `StreamEval (Quality / Stability / A–V Sync)` | ↑ / ↑ / ↑ | **冻结 `StreamEval (Human-55)`** | **仅评 55 条真人写实子集（25 说话 + 30 倾听，彻底剔除动漫/动物非真人题）**，回传后由评测组用统一本地多模态裁判（OmniJEV / Qwen-VL v2 结构化 5 秒切片裁判，严格对齐 `streameval_official_anchors.json`）跨全方法统一出分 |
 | `Blind Perceptual (Clarity / Nat.)` | ↑ / ↑ | `F2F001 / F2F004 / F2F007` | 回传原始 MP4 后由评测组统一匿名打乱（`Method_A..Z`），交 5x Gemini Ultra 原生视频双盲评审（1–10 分） |
 
 ### Table 2：端到端延迟、真实交付帧率与单流成本
@@ -60,9 +61,9 @@
 3. **保留原生画幅与音轨**：录制输出 MP4 时保留平台原始分辨率、帧率与原生音轨（`H.264 + AAC`），**不要自己提前裁脸**——统一头部 `1.6×` ROI 裁切由 `score_closed_submission.py` 自动对所有方法一致执行。
 4. **冷热启动分离**：记录 `Table 2` 延迟前先完成 WebRTC 建连与 1 轮热身（warmup），将建连时间与稳态响应延迟分开记录。
 5. **静音/全黑门控**：每条视频提交前必须跑过 `verify_submission.py`（检查音视频流完整、非黑屏、说话任务非静音、倾听任务含对齐用户音轨、时长误差合理）。
-6. **分档省预算跑法**：
-   - **第一档（必跑核心闭环，预计 $15–$40 / 平台）**：`F2F Core-30` + `Active Listening 5×126s` + `Barge-In (1s/2s/5s)` + `Long-180s (1条)` + `StreamEval Human-55`；
-   - **第二档（全量补齐）**：补齐 `F2F` 剩余 70 条（至 100/100）+ `AMC-452`（452 会话）。
+6. **分档省预算跑法**（精确时长见 `docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md`）：
+   - **第一档（视觉核心闭环，~46–52 min，约 `$16–$99` / 平台）**：`F2F Core-30 (9.8m)` + `StreamEval Human-55 (9.0m)` + `Active Listening 5×126s (10.5m)` + `E2E-10 对话` + `Barge-In (1s/2s/5s)` + `Long-180s (3m)` *(注：含 `StreamEval Human-55` 素材请直接 `pull_eval_kit.sh --tier full` 拉取 ~151 MB)*；
+   - **第二档（全量补齐）**：补齐 `F2F` 剩余 70 条（`+23.7m` 至 100/100）+ `AMC-452`（452 会话用户语音 `902.3m`，强烈建议仅调纯音频对话大脑 API 省视频费）。
 7. **禁止泄露账号密钥**：提交目录与日志中严禁包含 API Key、Cookie 或账户密码。
 8. **标准目录结构回传**：按以下目录打包并通过 `pack_submission.sh` 提交：
 
@@ -76,9 +77,12 @@
     sa_v1_061_avatar_performance.mp4 ...  # 严格按 streameval_human_aligned_manifest.jsonl 55 条
   listening_5x126s/
     p1.mp4 ... p5.mp4             # 5 张脸 × 126s（含对齐用户语音）
+  e2e_conv/                       # 全栈对话独立目录（专测 Voice ID / WER / E2E Resp.，不与 f2f_100 混放）
+    conv_01.mp4 ... conv_10.mp4
+    e2e_conv_log.jsonl
   barge_in/
     bargein_1s.mp4, bargein_2s.mp4, bargein_5s.mp4
-    barge_in_report.json          # stop_lat_ms, resp_lat_s, graceful, echo_self_trigger_count
+    barge_in_report.json          # trials[] + summary: stop_lat_ms, resp_lat_s (自打断句末算起), graceful, echo_self_trigger_count
   long_180s/
     long_180s_zh.mp4
     telemetry_180s.json           # frame_pts_ms, stalls_gt_200ms, av_drift_ms
@@ -102,7 +106,7 @@
 | **5** | **高清神经渲染 + 低延迟锁步推流** | **`HD-LIA`（`step_120200.pt`）+ 静态 CUDA Graph 复用 & 滑动窗口缓存 + `SmallWebRTC UDP`**（`AVSyncTimeline` 160 ms 音画对齐 + `h264_nvenc`） | 单卡 `1×RTX 4090 ≤12 GB` 稳态 25 FPS 实时并发渲染，推理 0 超分开销 |
 
 ### 闭源系统前端组件对齐规则（实测必守）
-1. **全栈闭源商业系统**（`Nuance Labs`、`Tavus CVI`、`Anam`、`HeyGen Interactive`）：平台已内置「语音大脑 + 打断状态机 + 视频渲染」，**直接按官方原生全栈端到端实测**，与我方完整 5 组件全栈直接公平对打。
+1. **全栈闭源商业系统**（`Nuance Labs`、`Tavus CVI`、`Anam`、`HeyGen LiveAvatar`）：平台已内置「语音大脑 + 打断状态机 + 视频渲染」，**直接按官方原生全栈端到端实测**，与我方完整 5 组件全栈直接公平对打。
 2. **模块化纯视频闭源 API**（`Beyond Presence (Genesis)` 等，表中标 `⋆`）：平台仅提供视频渲染，不含组件 ①②③；实测端到端指标（`E2E Resp.`、`Voice ID`、`WER`、`Barge-In`、`AMC-452`）时，**必须挂载与我方完全一致的前端语音与状态机组件**（原生 S2S 档：`GPT-Live / Qwen-Omni-Realtime` + 可选 `MeanVC 2` + 同一 `Silero VAD / 四态 FSM`；或级联档：`Paraformer + qwen3.6-flash + VoxCPM2`），并在 `run_manifest.json` 的 `frontend_profile` 字段中如实注明 `"native_s2s"` 或 `"cascaded"`。
 
 ---

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+eval_ws/
+closed_eval_workspace/
+submissions/
+*.tar.gz
