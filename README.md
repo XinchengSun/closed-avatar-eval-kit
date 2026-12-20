@@ -84,7 +84,18 @@ Full Chinese/English rulebook: [`FAIR_EVAL_PROTOCOL.md`](FAIR_EVAL_PROTOCOL.md).
 
 ---
 
-## 6. Quick Workflow
+## 6. Key Engineering Guides & Live Demo Video
+
+| Resource | Purpose |
+|---|---|
+| **[`docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md`](docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md)** | Actionable API endpoints, Audio-Passthrough / Echo / LITE vs Full-Duplex parity mapping, PCM formats, and exact 2025–2026 dollar budgets for all 5 commercial platforms (**Anam**, **Beyond Presence**, **Tavus CVI**, **HeyGen LiveAvatar**, **Nuance Labs**) |
+| **[`docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md`](docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md)** | Empirical 2×2 microphone leveling (`稳压`) ablation reminder, exact `WrapedWav2Vec` root-cause proof, and upgraded causal front-end design (`v1 → v2`) |
+| **[`scripts/adaptive_mic_leveler.py`](scripts/adaptive_mic_leveler.py)** | Zero-lookahead streaming causal audio leveler (`80 Hz HPF + 10 ms fast-attack / 200 ms release AGC + soft-knee tanh peak ceiling`) + acoustic diagnostic CLI |
+| **[`media/gpt_live_duplex_leveling_demo.mp4`](media/gpt_live_duplex_leveling_demo.mp4)** | Live `1:24` screen recording (`OpenVA-Dialogue · GPT-Live` WebRTC UDP + MacBook Air Built-in Mic with soft-limiting: zero lip bleed even at `-9.3 dBFS` peaks) |
+
+---
+
+## 7. Quick Workflow
 
 ```bash
 # 1. Initialize standardized submission directory

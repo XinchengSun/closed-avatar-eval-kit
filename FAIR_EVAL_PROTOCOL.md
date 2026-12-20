@@ -104,3 +104,10 @@
 ### 闭源系统前端组件对齐规则（实测必守）
 1. **全栈闭源商业系统**（`Nuance Labs`、`Tavus CVI`、`Anam`、`HeyGen Interactive`）：平台已内置「语音大脑 + 打断状态机 + 视频渲染」，**直接按官方原生全栈端到端实测**，与我方完整 5 组件全栈直接公平对打。
 2. **模块化纯视频闭源 API**（`Beyond Presence (Genesis)` 等，表中标 `⋆`）：平台仅提供视频渲染，不含组件 ①②③；实测端到端指标（`E2E Resp.`、`Voice ID`、`WER`、`Barge-In`、`AMC-452`）时，**必须挂载与我方完全一致的前端语音与状态机组件**（原生 S2S 档：`GPT-Live / Qwen-Omni-Realtime` + 可选 `MeanVC 2` + 同一 `Silero VAD / 四态 FSM`；或级联档：`Paraformer + qwen3.6-flash + VoxCPM2`），并在 `run_manifest.json` 的 `frontend_profile` 字段中如实注明 `"native_s2s"` 或 `"cascaded"`。
+
+---
+
+## 五、主动倾听音频稳压提醒 & 5 大闭源商用平台实操手册
+
+- **麦克风稳压（Audio Leveling）提醒与实测演示**：主动倾听任务（`step_001500.pt` 及同类流式音频驱动模型）对输入音频的异常幅值/瞬态尖峰高度敏感（与音色基本无关，主要源于未归一化波形直入 `Wav2Vec2` 8s 缓存 `GroupNorm` 引起的分布偏移）。详见 [`docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md`](docs/AUDIO_LEVELING_AND_ROBUSTNESS_NOTE.md)、升级版因果稳压脚本 [`scripts/adaptive_mic_leveler.py`](scripts/adaptive_mic_leveler.py) 及实录演示视频 [`media/gpt_live_duplex_leveling_demo.mp4`](media/gpt_live_duplex_leveling_demo.mp4)。
+- **5 家闭源商用平台 API 接入与预算测算**：各平台精确 REST/WebSocket/WebRTC 入口、音频透传采样率（16 kHz / 24 kHz）、计费粒度与 Tier-1/Tier-2 美元预算表，见 [`docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md`](docs/CLOSED_SOURCE_COMMERCIAL_EVAL_GUIDE.md)。
