@@ -1,6 +1,6 @@
 # Closed-Source Commercial Avatar Fair Evaluation Kit (v1.0)
 
-> **Public, zero-login benchmark kit** for apples-to-apples evaluation of closed-source commercial real-time conversational avatar platforms (**Nuance Labs**, **Tavus CVI**, **Beyond Presence**, **Anam**, **HeyGen Interactive**) against single-GPU and multi-GPU open-source baselines.
+> **Public, zero-login benchmark kit** for apples-to-apples evaluation of closed-source commercial real-time conversational avatar platforms (**Nuance Labs**, **Tavus CVI**, **Beyond Presence**, **Anam**, **HeyGen Interactive**) against our single-GPU real-time full-duplex system (`1×RTX 4090 ≤12 GB`) and open-source baselines.
 
 ---
 
@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/
 
 | Bundle | Contents | Download |
 |---|---|---|
-| **Scripts + All Frozen Manifests** (~874 KB) | 5 scripts, `FAIR_EVAL_PROTOCOL.md`, F2F-100 / Core-30, StreamEval Human-55, AMC-452 manifests + `SHA256SUMS.txt` | [closed_eval_scripts_and_manifests.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/closed_eval_scripts_and_manifests.tar.gz) |
+| **Scripts + All Frozen Manifests** (~876 KB) | 5 scripts, `README.md`, `FAIR_EVAL_PROTOCOL.md`, F2F-100 / Core-30, StreamEval Human-55, AMC-452 manifests + `SHA256SUMS.txt` | [closed_eval_scripts_and_manifests.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/closed_eval_scripts_and_manifests.tar.gz) |
 | **Tier-1 Core Stimuli Pack** (~18.3 MB) | `portrait_main.png`, `five_faces/p1..p5.png`, `ref_voice_zh_5s_16k.wav`, `F2F Core-30`, `listen_user_126s_16k.wav`, `long_180s_zh_16k.wav` | [stimuli_core_pack.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_core_pack.tar.gz) |
 | **F2F-100 Full Audio Pack** (~48.7 MB) | All 100 frozen 16 kHz PCM WAVs (`F2F001.wav` – `F2F100.wav`) | [stimuli_f2f_full100.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_f2f_full100.tar.gz) |
 | **StreamEval Human-55 Pack** (~82.9 MB) | Exact 55 frozen photorealistic human cases (25 speaking + 30 listening, zero anime/animals; 239 files) | [stimuli_streameval_human55.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_streameval_human55.tar.gz) |
@@ -35,19 +35,37 @@ curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/
 
 ---
 
-## 3. Target Closed-Source Commercial Systems
+## 3. Reference 5-Component Full-Duplex Stack (`GPT-Live` Optimized Infra) & Modular API Parity
+
+Our single-GPU real-time full-duplex reference system (`Openva-Dialogue-GPT-Live` optimized infra) combines **5 tightly integrated components (4 core + 1 optional streaming voice cloner)**:
+
+| # | Component | Exact Module (`GPT-Live` Optimized Infra) | Role & Verified Spec |
+|---|---|---|---|
+| **1** | **Full-Duplex Speech Brain** | **Native S2S Profile**: `GPT-Live` (or `QwenAudio / qwen3-omni-flash`)<br>**Cascaded Profile**: `Paraformer ASR + qwen3.6-flash LLM + VoxCPM2 TTS` | Bidirectional streaming audio dialogue over async WebSocket (replaces serial ASR→LLM→TTS wait in Native S2S mode) |
+| **2** | **Full-Duplex FSM & Gating (Infra Core)** | `pipecat_dystream/gpt_live/`: `Silero VAD` + `OutputSpeechGate` + 4-state FSM (`listen / respond_start / respond_continue / bargein_drain`) + `RealizationBlockPacer` + mic soft-limiter | Turn-taking control, sub-second graceful barge-in (0 echo self-trigger, zero leaked tail), hot first-packet preemption |
+| **3** | **Zero-Shot Streaming Voice Cloning (Optional)** | `MeanVC 2` (`voice_cloner.py`, placed between `OutputSpeechGate` and `RealizationBlockPacer`; handled natively by `VoxCPM2` in cascaded mode) | `120 ms` / 2-step real-time voice conversion with `O(1)` cache reset on barge-in |
+| **4** | **Role-Gated Dyadic Motion Backbone** | `DyStream` + `RGLA` (`step_001500.pt`, rank-8 adapter on `audio_other_proj`, 12,288 params) | Frame-causal streaming motion; speaking bypassed bit-identically, active listening reacts naturally to live user audio |
+| **5** | **HD Neural Renderer & Lock-Step Streaming** | `HD-LIA` (`step_120200.pt`) + static CUDA Graph replay & sliding-window cache + `SmallWebRTC UDP` (`AVSyncTimeline` 160 ms alignment + `h264_nvenc`) | Steady 25 FPS real-time full-stack on single consumer `1×RTX 4090 ≤12 GB`, zero online SR overhead |
+
+### How to Pair Closed-Source Platforms Fairly
+- **Full-Stack Commercial Platforms** (`Nuance Labs`, `Tavus CVI`, `Anam`, `HeyGen Interactive`): Test their native end-to-end stack directly against our 5-component stack.
+- **Modular Speech-to-Video APIs** (`Beyond Presence (Genesis)`, marked `⋆`): Because the platform provides video rendering only (no Components #1–#3), **you MUST attach the exact same frontend speech & duplex-FSM stack** (`GPT-Live / Qwen-Omni-Realtime [+ MeanVC 2] + Silero VAD/4-state FSM`, or `Paraformer + qwen3.6-flash + VoxCPM2`) and declare `"frontend_profile": "native_s2s"` or `"cascaded"` in `run_manifest.json`.
+
+---
+
+## 4. Target Closed-Source Commercial Systems
 
 | `system_id` | Commercial Platform | Avatar Mode | Pipeline Type | Fair Configuration Rule |
 |---|---|---:|---|---|
 | `nuance` | **Nuance Labs (Nora / Emma)** | `Fixed` | Full-stack (`S`) | Official default persona; save clear frontal frame as `ref_persona.png` |
 | `tavus` | **Tavus CVI** | `Fixed` | Full-stack (`S`) | Official default CVI persona; save clear frontal frame as `ref_persona.png` |
-| `beyond` | **Beyond Presence (Genesis)** | `Custom` | Modular video API (`*`) | Upload `portrait_main.png` / `p1..p5.png`; pair with identical ASR–LLM–TTS stack |
+| `beyond` | **Beyond Presence (Genesis)** | `Custom` | Modular video API (`*`) | Upload `portrait_main.png` / `p1..p5.png`; attach identical frontend Components #1–#3 above |
 | `anam` | **Anam (Cara-4.1)** | `Custom` | Full-stack (`S`) | Upload `portrait_main.png` / `p1..p5.png` (declare `fixed` in `run_manifest.json` if tier-restricted) |
 | `heygen` | **HeyGen Interactive** | `Custom` | Full-stack (`S`) | Upload `portrait_main.png` / `p1..p5.png`; disable non-default beauty/blur filters |
 
 ---
 
-## 4. Exact Three-Table Metric Matrix
+## 5. Exact Three-Table Metric Matrix
 
 - **Table 1 (Quality, Lip-Sync, Dual-Modal ID, StreamEval, Blind Perceptual)**:
   - `Sync-C ↑`, `Sync-D ↓`, `Face ID ↑` on **F2F-100** (scored after **Unified DyStream 1.6× Head-ROI `512×512`** zero-stretch crop — never pre-crop manually!)
@@ -62,11 +80,11 @@ curl -fsSL https://raw.githubusercontent.com/XinchengSun/closed-avatar-eval-kit/
   - `AMC-452 (Audio)`: `ARS / Micro-Rubric (%)` with strictly raw audio input
   - `Long-Horizon (180s)`: `ΔFace ID (first 30s vs last 30s)`, `A/V Drift (ms)`, `Stalls (>200ms)`
 
-Read full protocol details in [`FAIR_EVAL_PROTOCOL.md`](FAIR_EVAL_PROTOCOL.md).
+Full Chinese/English rulebook: [`FAIR_EVAL_PROTOCOL.md`](FAIR_EVAL_PROTOCOL.md).
 
 ---
 
-## 5. Quick Workflow
+## 6. Quick Workflow
 
 ```bash
 # 1. Initialize standardized submission directory
