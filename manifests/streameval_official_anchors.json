@@ -1,0 +1,60 @@
+{
+  "schema_version": "tpami.streameval.official_anchors/1",
+  "source": "streameval.ai public leaderboard (verified reference anchors)",
+  "protocol_binding": {
+    "scoring_v2_sha256": "6d20e8d8980010a58fd1b7fb3c1ff25daa8e9b0e4ccb312871bf50ef7b39de05",
+    "evaluation_v2_sha256": "432a4159bb6b7e07b64701cdc01bd8dbd6262cd9f0d29429340621bfda8aebf8",
+    "av_sync_rule_v2_sha256": "aa4a149432017be56b81a00ff5ff3d75409d3f035c66a56def312f6365958a05",
+    "visual_judge_version": "streameval.structured-judge/6",
+    "visual_prompts_sha256": "2d4de623b355dbdfed6549ad03e91706ec5ceac57da753eef9752f298ace2f83",
+    "av_sync_judge_version": "streameval.av-sync/2",
+    "av_sync_prompts_sha256": "b16940c8080d846417a8e6edc405d7806a3138b76c9ef52ea492e69c9bb98492",
+    "official_visual_judge_primary": "qwen3.8-max-0902",
+    "official_visual_judge_second": "qwen3-vl-plus",
+    "official_av_sync_judge": "gpt-6-astra"
+  },
+  "leaderboard_anchors": [
+    {
+      "model": "Vidu S3 Avatar",
+      "overall_score": 95.05,
+      "source": "streameval.ai",
+      "verified": true
+    },
+    {
+      "model": "Tavus CVI Full",
+      "overall_score": 86.65,
+      "source": "streameval.ai",
+      "verified": true
+    },
+    {
+      "model": "AVTR-1",
+      "overall_score": 84.14,
+      "source": "streameval.ai",
+      "verified": true
+    },
+    {
+      "model": "MuseTalk 1.5",
+      "overall_score": 79.66,
+      "source": "streameval.ai",
+      "verified": true
+    },
+    {
+      "model": "SoulX-FlashTalk 14B",
+      "overall_score": 77.9,
+      "source": "streameval.ai",
+      "verified": true
+    },
+    {
+      "model": "AptAvatar 14B",
+      "overall_score": 75.01,
+      "source": "streameval.ai",
+      "verified": true
+    }
+  ],
+  "table1_target_columns": [
+    "Quality (0-100)",
+    "Stability (0-100)",
+    "A-V Sync (0-100)"
+  ],
+  "alignment_note": "Visual Quality, Stability, and Identity use exact official StreamEval v2 prompts and DashScope judge (qwen3.8-max-0902 + qwen3-vl-plus). Official leaderboard A-V Sync uses gpt-6-astra over >=10 sessions; local vlm_chat (qwen3.8-max-0902) or mediapipe modes are tagged with judge_backend & official_board_comparable."
+}
