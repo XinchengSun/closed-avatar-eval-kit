@@ -137,7 +137,9 @@ def init_submission_skeleton(out_dir: Path, system_id: str, avatar_mode: str, pl
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sdk_or_api_version": "FILL_ME",
         "pricing_usd_per_min": plan_cost,
-        "modular_stack_note": "If modular (e.g. beyond), confirm same ASR-LLM-TTS stack as baseline.",
+        "frontend_profile": "native_s2s | cascaded | full_stack_closed",
+        "frontend_components": "GPT-Live (or QwenAudio) + pipecat_dystream/gpt_live 4-state FSM + optional MeanVC2 (or Paraformer+qwen3.6-flash+VoxCPM2)",
+        "modular_stack_note": "Required for modular video APIs (e.g. beyond): must match our exact frontend Components #1-#3.",
         "fair_eval_rules_acked": True,
     }
     mp = out_dir / "run_manifest.json"
