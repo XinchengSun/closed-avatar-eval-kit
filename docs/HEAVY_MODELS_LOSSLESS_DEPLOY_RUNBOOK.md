@@ -56,7 +56,10 @@ python3 scripts/capture_closed_api_template.py \
 ### 模型 ②：`TaoMate-R1 / MiniMax-H3`（重要：Ref2VA 为文生音视频，不是外部 WAV 口型驱动！）
 - **架构口径澄清（必读！）**：`TaoMate-R1 (Ref2VA)` 是**参考图 + 文本提示词 → 同步生成视频与伴生语音**的联合音视频生成模型（不接受外部 WAV 音频直接驱动口型）。因此：
   - **说话任务（`F2F Core-30` / `StreamEval` 说话 / `Long-180s`）**：输入对应人像 + 下方锁定中性口播提示词，由模型原生同步生成带语音的视频：
-    - 说话固定提示词（中文口播）：`"A photorealistic studio portrait of the person speaking clearly, naturally, and expressively to the camera in fluent Mandarin Chinese, balanced lighting, steady camera, natural eye contact and lip movement."` + 具体口播文本（若为 `F2F`，使用统一固定中文口播稿并在 `run_manifest.json` 注明 `taomate_ref2va_text_driven: true`；`WER` 直接拿 ASR 转写生成语音对比该口播稿，`Voice ID` 测跨句自一致性，`Sync-C/D` 测其原生音画同步）；
+    - 说话固定提示词（中文口播）：`"A photorealistic studio portrait of the person speaking clearly, naturally, and expressively to the camera in fluent Mandarin Chinese, balanced lighting, steady camera, natural eye contact and lip movement."` + 具体口播文本：
+      - **`F2F`（Core-30 / Full-100）**：直接逐条读取 `manifests/f2f_100_transcripts.json` 中对应 `case_id` 的 `full_text`（与 `F2F001..F2F100.wav` 1-to-1 原文对齐，无需额外转写；在 `run_manifest.json` 注明 `taomate_ref2va_text_driven: true`，`WER` 直接拿 ASR 转写生成语音对比该 `full_text`，`Voice ID` 测跨句自一致性，`Sync-C/D` 测其原生音画同步）；
+      - **`Long-180s`**：使用 `manifests/f2f_100_transcripts.json` 中的 `long_180s_fixed_prompt_zh`（配合官方 `warm` bank 连续生成至 180s）；
+      - **`StreamEval` 说话（25 条）**：可对每条 `audio_*.wav` 用本地 ASR 转写或直接复述对应说话场景中文口播，并在 `run_manifest.json` 记录实际输入文本。
   - **倾听任务（`Listening 5×126s` / `StreamEval` 倾听）**：输入 `p1..p5.png` + 固定倾听提示词 `"The person sits calmly facing the camera, listening attentively with subtle natural blinking and gentle breathing, lips gently closed, silent, steady camera."`，成片封装对齐的 `listen_user_126s_16k.wav`。
 - **100% 无损显存解耦跑法**：
   1. **阶段 1**：单独加载 `MiniMax-H3/text_encoder`（`63 GB`），一次性把上述少量固定提示词编码成 `.pt` 缓存在盘，随即彻底 `del text_encoder; gc.collect(); torch.cuda.empty_cache()` 腾空 63 GB；
