@@ -61,6 +61,18 @@ else
     fetch_tar "stimuli_f2f_full100.tar.gz"
     fetch_tar "stimuli_streameval_human55.tar.gz"
   fi
+  echo "[SYNC] Overlaying real portrait PNGs (replacing any legacy v1.0 symlinks)..."
+  mkdir -p "$DEST_ABS/stimuli/portraits/five_faces"
+  for prel in \
+    stimuli/portraits/portrait_main.png \
+    stimuli/portraits/five_faces/p1.png \
+    stimuli/portraits/five_faces/p2.png \
+    stimuli/portraits/five_faces/p3.png \
+    stimuli/portraits/five_faces/p4.png \
+    stimuli/portraits/five_faces/p5.png; do
+    rm -f "$DEST_ABS/$prel"
+    curl -fsSL --retry 3 "$RAW_MAIN/$prel" -o "$DEST_ABS/$prel"
+  done
   echo "[SYNC] Overlaying latest v1.1 docs & scripts from main (strict mode)..."
   for rel in \
     README.md \

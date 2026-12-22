@@ -66,9 +66,15 @@ bash scripts/pack_submission.sh ./submissions/aptavatar_14b ./eval_ws open_heavy
 
 | Bundle | 内容 | 下载 |
 |---|---|---|
+| **6 Real Portrait PNGs Hotfix** (~4.65 MB) | 实体 `portrait_main.png` (941×1672) + `five_faces/p1..p5.png` (512×512)，用于替换旧版 `stimuli_core_pack.tar.gz` 中的失效软链 | [portraits_6files.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/portraits_6files.tar.gz) |
 | **Scripts + All Frozen Manifests** (~876 KB) | 全部冻结 JSON/JSONL 清单 + `SHA256SUMS.txt` | [closed_eval_scripts_and_manifests.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/closed_eval_scripts_and_manifests.tar.gz) |
 | **Tier-1 Core Stimuli Pack** (~18.3 MB) | `portrait_main.png`, `five_faces/p1..p5.png`, `ref_voice_zh_5s_16k.wav`, `F2F Core-30`, `listen_user_126s_16k.wav`, `long_180s_zh_16k.wav` | [stimuli_core_pack.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_core_pack.tar.gz) |
 | **F2F-100 Full Audio Pack** (~48.7 MB) | 全部 100 条冻结 16 kHz PCM WAV (`F2F001.wav` – `F2F100.wav`) | [stimuli_f2f_full100.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_f2f_full100.tar.gz) |
 | **StreamEval Human-55 Pack** (~82.9 MB) | 精确 55 条真人写实题（25 说话 + 30 倾听，0 动漫/动物，239 文件） | [stimuli_streameval_human55.tar.gz](https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/stimuli_streameval_human55.tar.gz) |
 
+> **已解压旧版 `stimuli_core_pack.tar.gz` 的一行解阻命令**（直接覆盖 6 个失效软链为实体 PNG，在你的 `eval_ws` 目录执行）：
+> ```bash
+> rm -f stimuli/portraits/portrait_main.png stimuli/portraits/five_faces/p*.png && curl -fSL https://github.com/XinchengSun/closed-avatar-eval-kit/releases/download/v1.0/portraits_6files.tar.gz | tar -xzf -
+> ```
+>
 > **AMC-452（Audio MultiChallenge, 452 会话）**：从官方 HuggingFace [`ScaleAI/audiomc`](https://huggingface.co/datasets/ScaleAI/audiomc) 拉取原始音频并与 `manifests/amc_452_manifest.jsonl` 对齐（**严禁喂入文本转录**）。
