@@ -1,0 +1,116 @@
+{
+  "schema_version": "e2e_prompts/1.0",
+  "language": "zh",
+  "prompts": [
+    {
+      "case_id": "e2e_zh_01",
+      "language": "zh",
+      "text": "你好，请用两三句话简单介绍一下今天上海春季常见的天气特点。",
+      "audio_relpath": "stimuli/audio/e2e_zh_01.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 7.434,
+      "rms_db": -20.32,
+      "sha256": "f20c0ac89985a339902f10e73fd00dd1042c5906b0e61f65bcf4b1cb583b180d"
+    },
+    {
+      "case_id": "e2e_zh_02",
+      "language": "zh",
+      "text": "如果我周末想去杭州西湖散步，你会推荐哪两个最适合拍照的景点？",
+      "audio_relpath": "stimuli/audio/e2e_zh_02.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 7.213,
+      "rms_db": -20.05,
+      "sha256": "fe9d9d17a23b0decd415696e04b634511306ab3cbef38df2692ee6f40a3630a8"
+    },
+    {
+      "case_id": "e2e_zh_03",
+      "language": "zh",
+      "text": "请问早上喝黑咖啡和喝绿茶，在提神效果上有什么主要区别？",
+      "audio_relpath": "stimuli/audio/e2e_zh_03.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 6.759,
+      "rms_db": -20.0,
+      "sha256": "587bc2d3089a59c8bb6293078fbe8e31d6be818c0b551b6f58a6ce8ec1228d58"
+    },
+    {
+      "case_id": "e2e_zh_04",
+      "language": "zh",
+      "text": "我最近睡眠不太好，你可以给我三个简单又容易坚持的助眠小建议吗？",
+      "audio_relpath": "stimuli/audio/e2e_zh_04.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 7.176,
+      "rms_db": -19.53,
+      "sha256": "d6dcbe3e6c0df679df7c9aee7ac9849e2ea97c554ba43dba0ee56ee7845c8d4e"
+    },
+    {
+      "case_id": "e2e_zh_05",
+      "language": "zh",
+      "text": "请用通俗易懂的话解释一下，为什么天空在晴天看起来是蓝色的？",
+      "audio_relpath": "stimuli/audio/e2e_zh_05.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 6.852,
+      "rms_db": -20.2,
+      "sha256": "cbefae8fed2cb5046450e733fe08d468d00e3798afcf6849eb6da86fdeda9c33"
+    },
+    {
+      "case_id": "e2e_zh_06",
+      "language": "zh",
+      "text": "如果我想在二十分钟内做一道健康又快手的晚餐，你推荐做什么菜？",
+      "audio_relpath": "stimuli/audio/e2e_zh_06.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 7.364,
+      "rms_db": -20.52,
+      "sha256": "613b2aeae0b36cd54b7d54d414b0d360b8d684d6d2d6c8db9f4ebe05cc721530"
+    },
+    {
+      "case_id": "e2e_zh_07",
+      "language": "zh",
+      "text": "去高原旅行之前，一般需要提前准备哪些物品来预防高原反应？",
+      "audio_relpath": "stimuli/audio/e2e_zh_07.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 7.063,
+      "rms_db": -19.81,
+      "sha256": "33f9cc0208dca5ee909123614d38bd3e11eecef8a17a00169fb7e8ef3e93c7d4"
+    },
+    {
+      "case_id": "e2e_zh_08",
+      "language": "zh",
+      "text": "请问人工智能里的语音识别和语音合成分别负责什么工作？",
+      "audio_relpath": "stimuli/audio/e2e_zh_08.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.761,
+      "rms_db": -20.22,
+      "sha256": "ecba9e585868e0f227081d4c2226c6122756971f890f89ac976038dbdc17089a"
+    },
+    {
+      "case_id": "e2e_zh_09",
+      "language": "zh",
+      "text": "如果我在台上演讲前非常紧张，有什么可以立刻缓解紧张的方法？",
+      "audio_relpath": "stimuli/audio/e2e_zh_09.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 7.062,
+      "rms_db": -20.09,
+      "sha256": "fbabb90ca4682dfca2abf77a5b00e6650d31fd1ee5916f5dbbc9846817f8ba9d"
+    },
+    {
+      "case_id": "e2e_zh_10",
+      "language": "zh",
+      "text": "请帮我推荐一本适合通勤路上阅读的科普书，并说说推荐理由。",
+      "audio_relpath": "stimuli/audio/e2e_zh_10.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 6.864,
+      "rms_db": -20.24,
+      "sha256": "1df2e381cf5cbf531cbd8a60cf3f845ce29f2117206df1d97f9e1e0d444c52e4"
+    }
+  ]
+}

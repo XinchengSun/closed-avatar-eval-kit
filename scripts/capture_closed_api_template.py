@@ -1,25 +1,15 @@
 #!/usr/bin/env python3
 """
-Unified Avatar Capture, Lossless Attestation & Telemetry Harness (v1.1)
+Unified Avatar Capture, Lossless Attestation & Telemetry Harness (v1.2)
 =======================================================================
 Supports BOTH:
   - 5 Closed-Source Commercial Systems: nuance, tavus, beyond, anam, heygen
   - 3 Rescued Heavy Open-Source Models: aptavatar_14b, taomate_r1, vidu_s3_pro (plus custom_open)
 
 Provides standardized timing hooks, directory creation, lossless-reproduction
-attestation, and JSON telemetry logging for Table 2 (Render TTFF, Chunk, E2E Resp.,
-Deliv. FPS) and Table 3 (Barge-In Stop/Resp Latency, Echo Self-Trigger, 180s Frame PTS
-& Stalls > 200ms).
-
-Usage:
-  # Closed-source commercial system
-  python3 scripts/capture_closed_api_template.py \
-    --system anam --avatar-mode custom --tier core --kit-dir ./eval_ws --out-dir ./submissions/anam --init-only
-
-  # Rescued heavy open-source model (lossless offload / pipeline-parallel)
-  python3 scripts/capture_closed_api_template.py \
-    --system aptavatar_14b --avatar-mode custom --execution-mode block_cpu_offload_lossless \
-    --tier core --kit-dir ./eval_ws --out-dir ./submissions/aptavatar_14b --init-only
+attestation, and JSON telemetry logging for Table 2 (warm-onset Render TTFF,
+Chunk=N/A for Cloud WebRTC APIs, E2E Resp., Deliv. FPS, WAN RTT & packet loss)
+and Table 3 (Barge-In Stop/Resp Latency, Echo Self-Trigger, 180s Frame PTS & Stalls > 200ms).
 """
 from __future__ import annotations
 
@@ -44,17 +34,21 @@ class TurnTelemetry:
     system_id: str
     t_request_sent_ms: float
     t_utterance_end_ms: float
+    t_first_audio_chunk_sent_ms: float | None = None    # Warm-session passthrough first PCM chunk TX timestamp
+    t_audio_or_lip_onset_ms: float | None = None        # min(t_rx_audio_energy_onset, t_lip_aperture_onset_gt_3sigma)
     t_first_audio_ms: float | None = None
     t_first_video_ms: float | None = None
-    t_first_media_boundary_ms: float | None = None   # max(t_first_audio_ms, t_first_video_ms) when synced
-    chunk_s: float | None = None
+    t_first_media_boundary_ms: float | None = None      # max(t_first_audio_ms, t_first_video_ms) when synced
+    chunk_s: float | None = None                        # MUST stay None (N/A) for all 5 Cloud WebRTC APIs!
+    wan_rtt_ms: float | None = None                     # Clean direct-network WAN RTT to API media edge
+    packet_loss_pct: float | None = None                # Observed WebRTC receiver packet loss (%)
     frame_pts_ms: list[float] = field(default_factory=list)  # wall-clock receiver timestamps of unique decoded frames
     av_drift_ms: float | None = None
     # Barge-in fields (only for task == "barge_in")
     bargein_delay_s: float | None = None
     t_interrupt_sent_ms: float | None = None            # When user's interrupting speech STARTS
     t_interrupt_utterance_end_ms: float | None = None   # When user's interrupting speech ENDS (required for resp_lat_s)
-    t_assistant_stop_ms: float | None = None            # When assistant's old speech STOPS
+    t_assistant_stop_ms: float | None = None            # When assistant's old speech STOPS (client-perceived for Cloud WebRTC)
     t_next_reply_first_audio_ms: float | None = None    # When assistant's NEW reply first audio arrives
     graceful: bool | None = None
     echo_self_trigger_count: int = 0
@@ -66,11 +60,20 @@ class TurnTelemetry:
             if self.t_first_audio_ms is not None
             else None
         )
-        render_ttff_s = (
-            round((self.t_first_video_ms - self.t_request_sent_ms) / 1000.0, 4)
-            if self.t_first_video_ms is not None
-            else None
-        )
+        # Warm WebRTC sessions always emit idle video frames immediately; NEVER measure Render TTFF
+        # from raw t_first_video_ms on warm cloud sessions! Use onset (audio energy or lip > base+3sigma)
+        # minus first audio chunk TX timestamp whenever available.
+        if self.t_audio_or_lip_onset_ms is not None:
+            t_tx = (
+                self.t_first_audio_chunk_sent_ms
+                if self.t_first_audio_chunk_sent_ms is not None
+                else self.t_request_sent_ms
+            )
+            render_ttff_s = round(max(0.0, (self.t_audio_or_lip_onset_ms - t_tx) / 1000.0), 4)
+        elif self.system_id not in CLOSED_SYSTEMS and self.t_first_video_ms is not None:
+            render_ttff_s = round((self.t_first_video_ms - self.t_request_sent_ms) / 1000.0, 4)
+        else:
+            render_ttff_s = None
         first_media_ms = self.t_first_media_boundary_ms
         if first_media_ms is None and self.t_first_audio_ms is not None and self.t_first_video_ms is not None:
             first_media_ms = max(self.t_first_audio_ms, self.t_first_video_ms)
@@ -99,14 +102,18 @@ class TurnTelemetry:
             if (self.t_next_reply_first_audio_ms is not None and self.t_interrupt_utterance_end_ms is not None)
             else None
         )
+        # Enforce chunk_s = None (N/A) for all 5 Cloud WebRTC APIs (playout pacing hides server chunking)
+        chunk_s_out = None if self.system_id in CLOSED_SYSTEMS else self.chunk_s
         out: dict[str, Any] = {
             "case_id": self.case_id,
             "task": self.task,
             "system_id": self.system_id,
             "render_ttff_s": render_ttff_s,
-            "chunk_s": self.chunk_s,
+            "chunk_s": chunk_s_out,
             "e2e_resp_ttfa_s": e2e_ttfa_s,
             "first_media_boundary_s": first_media_s,
+            "wan_rtt_ms": self.wan_rtt_ms,
+            "packet_loss_pct": self.packet_loss_pct,
             "deliv_fps": deliv_fps,
             "span_s": round(span_s, 3),
             "av_drift_ms": self.av_drift_ms,
@@ -199,49 +206,58 @@ def init_submission_skeleton(
     force_manifest: bool = False,
 ) -> None:
     is_open_heavy = system_id in OPEN_HEAVY_SYSTEMS
+    is_beyond = system_id == "beyond"
+    is_nuance = system_id == "nuance"
     subdirs = [
-        "f2f_100/telemetry",
-        "streameval_human55/telemetry",
         "listening_5x126s/telemetry",
         "long_180s",
     ]
-    if not is_open_heavy:
-        subdirs.extend(["e2e_conv/telemetry", "barge_in", "amc_452"])
+    if not is_nuance:
+        subdirs.extend(["f2f_100/telemetry", "streameval_human55/telemetry"])
+    if not is_open_heavy and not is_beyond:
+        subdirs.extend(["e2e_conv/telemetry", "barge_in"])
     for sub in subdirs:
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
 
     if is_open_heavy:
         default_frontend_profile = "renderer_only_open_source"
         default_frontend_components = "N/A (renderer-only open baseline)"
-    elif system_id == "beyond":
-        default_frontend_profile = "REQUIRED_FOR_MODULAR_API: set to native_s2s or cascaded"
-        default_frontend_components = (
-            "GPT-Live (or QwenAudio) + pipecat_dystream/gpt_live 4-state FSM + optional MeanVC2 "
-            "(or Paraformer+qwen3.6-flash+VoxCPM2)"
-        )
+        eval_scope = "open_heavy_lossless"
+    elif is_beyond:
+        default_frontend_profile = "renderer_only_s2v"
+        default_frontend_components = "N/A (pure Speech-to-Video LiveKit DataStreamAudioOutput API; E2E/Barge-In/AMC=N/A)"
+        eval_scope = "closed_modular"
+    elif is_nuance:
+        default_frontend_profile = "full_stack_closed"
+        default_frontend_components = "N/A (platform native EN-only full-stack E2E conversational API)"
+        eval_scope = "closed_e2e_only"
     else:
         default_frontend_profile = "full_stack_closed"
         default_frontend_components = "N/A (platform native full-stack)"
+        eval_scope = "closed_full"
+
+    default_lang = "en_only_platform" if is_nuance else "zh_primary_en_streameval_amc"
+    default_se_mode = (
+        "not_applicable_e2e_only"
+        if is_nuance
+        else ("per_case_55_portraits" if system_id == "anam" else "single_avatar_quota_fallback")
+    )
 
     manifest = {
-        "schema_version": "avatar_fair_submission/1.1",
+        "schema_version": "avatar_fair_submission/1.2",
         "system_id": system_id,
-        "eval_scope": (
-            "open_heavy_lossless"
-            if is_open_heavy
-            else ("closed_modular" if system_id == "beyond" else "closed_full")
-        ),
+        "eval_scope": eval_scope,
         "tier": tier,
         "avatar_mode": avatar_mode,
-        "streameval_portrait_mode": "per_case_55_portraits | single_avatar_quota_fallback",
-        "language_mode": "zh_primary_en_streameval_amc | en_only_platform",
+        "streameval_portrait_mode": default_se_mode,
+        "language_mode": default_lang,
         "execution_mode": execution_mode,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sdk_or_api_version": "FILL_ME",
         "pricing_usd_per_min": "0 (self-hosted GPU)" if is_open_heavy else plan_cost,
         "frontend_profile": default_frontend_profile,
         "frontend_components": default_frontend_components,
-        "audio_leveling_frontend": "none | v1_hop_rms | v2.1_slow_linear (NEVER modify frozen benchmark WAVs)",
+        "audio_leveling_frontend": "none",
         "lossless_reproduction_attestation": {
             "repo_url_and_commit_sha": "N/A (closed API)" if not is_open_heavy else "FILL_ME",
             "checkpoint_variant": "cloud_api" if not is_open_heavy else "official_bf16 | official_w4a8 | official_fp8",

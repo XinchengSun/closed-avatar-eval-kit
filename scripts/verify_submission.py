@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """
-Hard-Gate Submission Validator for Closed-Source & Rescued Heavy Open-Source Avatar Evaluations (v1.1)
+Hard-Gate Submission Validator for Closed-Source & Rescued Heavy Open-Source Avatar Evaluations (v1.2)
 ======================================================================================================
 Strict zero-false-pass / zero-false-fail validator before handback:
   1. Valid MP4 container with video stream (fps >= 10) & required audio stream (non-silent > -55 dB)
   2. Start / Mid / End (10% / 50% / 85%) non-black & non-frozen visual check via ffmpeg signalstats
      (black_video = hard fail everywhere; frozen_video = warning only on pure-silence Idle listening)
   3. Per-case duration parity against frozen manifests:
-     - F2F Core-30 / Full-100: requires manifests/core30_ids.txt (NO silent fallback!)
+     - F2F Core-30 / Full-100: requires manifests/core30_ids.txt (NO silent fallback!); skipped for closed_e2e_only (Nuance)
      - StreamEval Human-55: checks EACH case against max(0.8s, 0.85 * audio_total_s) and enforces
-       require_audio=True on all 25 avatar_performance (speaking) cases
+       require_audio=True on all 25 avatar_performance (speaking) cases; skipped for closed_e2e_only (Nuance)
      - Listening 5x126s: min_dur_s = 120.0 (guarantees [102-116s] VLM & [104-110s] Blind windows)
-     - Long-180s: min_dur_s = 170.0 + telemetry_180s.json schema check (frame_pts_ms list)
-  4. Scope- & Tier-aware missing-file gate (--eval-scope & --tier core|full) respecting declared
-     run_manifest.json["failed_cases"] so empty submissions NEVER false-pass
-  5. Strict run_manifest.json check rejecting FILL_ME / template pipe placeholders & degradation flags
+     - Long-180s: min_dur_s = 170.0 (long_180s_zh.mp4 or long_180s_en.mp4 for en_only_platform) + telemetry_180s.json
+  4. Scope- & Tier-aware missing-file gate (--eval-scope closed_full|closed_modular|closed_e2e_only|open_heavy_lossless)
+     respecting declared run_manifest.json["failed_cases"] so empty submissions NEVER false-pass
+  5. Strict run_manifest.json check rejecting FILL_ME / template pipe placeholders & degradation flags;
+     validates ref_persona.png when avatar_mode == "fixed"
   6. Schema checks on barge_in_report.json, telemetry_180s.json, e2e_conv_log.jsonl, amc_452/predictions.jsonl
 
 Usage:
   python3 scripts/verify_submission.py --submission-dir ./submissions/anam --kit-dir ./eval_ws --eval-scope closed_full --tier core
+  python3 scripts/verify_submission.py --submission-dir ./submissions/beyond --kit-dir ./eval_ws --eval-scope closed_modular --tier full
+  python3 scripts/verify_submission.py --submission-dir ./submissions/nuance --kit-dir ./eval_ws --eval-scope closed_e2e_only --tier full
   python3 scripts/verify_submission.py --submission-dir ./submissions/aptavatar_14b --kit-dir ./eval_ws --eval-scope open_heavy_lossless --tier core
 """
 from __future__ import annotations
@@ -36,32 +39,57 @@ PLACEHOLDER_TOKENS = ("FILL_ME", "REQUIRED_FOR_MODULAR_API", "native_s2s | casca
 
 
 def ffprobe_meta(mp4: Path) -> dict[str, Any]:
-    r = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-show_entries",
-            "format=duration,size:stream=codec_type,width,height,r_frame_rate,nb_frames",
-            "-of", "json", str(mp4),
-        ],
-        capture_output=True, text=True, check=False,
+    if shutil.which("ffprobe"):
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries",
+                "format=duration,size:stream=codec_type,width,height,r_frame_rate,nb_frames",
+                "-of", "json", str(mp4),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if r.returncode != 0:
+            return {"ok": False, "error": r.stderr.strip()[:200]}
+        d = json.loads(r.stdout)
+        streams = d.get("streams") or []
+        v = next((s for s in streams if s.get("codec_type") == "video"), None)
+        a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        dur = float((d.get("format") or {}).get("duration") or 0.0)
+        fps = 0.0
+        if v and v.get("r_frame_rate") and "/" in str(v["r_frame_rate"]):
+            num, den = v["r_frame_rate"].split("/", 1)
+            fps = float(num) / max(1.0, float(den))
+        return {
+            "ok": bool(v and dur > 0.5),
+            "has_video": bool(v),
+            "has_audio": bool(a),
+            "width": int(v["width"]) if v and v.get("width") else 0,
+            "height": int(v["height"]) if v and v.get("height") else 0,
+            "fps": round(fps, 2),
+            "duration_s": round(dur, 2),
+            "size_kb": round(mp4.stat().st_size / 1024.0, 1),
+        }
+
+    # Graceful fallback when only ffmpeg (no ffprobe binary) is on PATH
+    r = subprocess.run(["ffmpeg", "-i", str(mp4)], capture_output=True, text=True, check=False)
+    err = r.stderr or ""
+    m_dur = re.search(r"Duration:\s*(\d+):(\d+):([\d\.]+)", err)
+    dur = (
+        int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
+        if m_dur
+        else 0.0
     )
-    if r.returncode != 0:
-        return {"ok": False, "error": r.stderr.strip()[:200]}
-    d = json.loads(r.stdout)
-    streams = d.get("streams") or []
-    v = next((s for s in streams if s.get("codec_type") == "video"), None)
-    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    dur = float((d.get("format") or {}).get("duration") or 0.0)
-    fps = 0.0
-    if v and v.get("r_frame_rate") and "/" in str(v["r_frame_rate"]):
-        num, den = v["r_frame_rate"].split("/", 1)
-        fps = float(num) / max(1.0, float(den))
+    m_v = re.search(r"Stream #[^\n]*Video:[^\n]*?(\d{2,5})x(\d{2,5})[^\n]*?([\d\.]+)\s*fps", err)
+    has_audio = bool(re.search(r"Stream #[^\n]*Audio:", err))
+    if not m_v:
+        return {"ok": False, "error": err[-200:].strip()}
     return {
-        "ok": bool(v and dur > 0.5),
-        "has_video": bool(v),
-        "has_audio": bool(a),
-        "width": int(v["width"]) if v and v.get("width") else 0,
-        "height": int(v["height"]) if v and v.get("height") else 0,
-        "fps": round(fps, 2),
+        "ok": dur > 0.5,
+        "has_video": True,
+        "has_audio": has_audio,
+        "width": int(m_v.group(1)),
+        "height": int(m_v.group(2)),
+        "fps": round(float(m_v.group(3)), 2),
         "duration_s": round(dur, 2),
         "size_kb": round(mp4.stat().st_size / 1024.0, 1),
     }
@@ -212,8 +240,8 @@ def validate_manifest(rm_path: Path) -> tuple[dict[str, Any], list[str]]:
             if lra.get(k) is None or _has_placeholder(lra.get(k)):
                 issues.append(f"unfilled_or_placeholder:lossless_reproduction_attestation.{k}")
 
-    if m.get("system_id") == "beyond" and m.get("frontend_profile") not in ("native_s2s", "cascaded"):
-        issues.append("beyond_frontend_profile_must_be_native_s2s_or_cascaded")
+    if m.get("system_id") == "beyond" and m.get("frontend_profile") not in ("renderer_only_s2v", "native_s2s", "cascaded"):
+        issues.append("beyond_frontend_profile_must_be_renderer_only_s2v_or_native_s2s_or_cascaded")
     return m, issues
 
 
@@ -297,17 +325,21 @@ def validate_amc_predictions(path: Path) -> dict[str, Any]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Hard-Gate Validator for Fair Avatar Submissions (v1.1)")
+    ap = argparse.ArgumentParser(description="Hard-Gate Validator for Fair Avatar Submissions (v1.2)")
     ap.add_argument("--submission-dir", type=Path, required=True)
     ap.add_argument("--kit-dir", type=Path, default=Path("."))
-    ap.add_argument("--eval-scope", choices=["auto", "closed_full", "closed_modular", "open_heavy_lossless"], default="auto")
+    ap.add_argument(
+        "--eval-scope",
+        choices=["auto", "closed_full", "closed_modular", "closed_e2e_only", "open_heavy_lossless"],
+        default="auto",
+    )
     ap.add_argument("--tier", choices=["core", "full"], default="core", help="core=Core-30+5x126s+180s(+BargeIn); full=adds F2F-100+StreamEval-55")
     ap.add_argument("--allow-partial", action="store_true", help="Report missing files without failing exit code (for mid-run QC only; NEVER use for final pack)")
     ap.add_argument("--skip-visual-check", action="store_true", help="Skip ffmpeg signalstats black/frozen check")
     args = ap.parse_args()
 
-    if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
-        print("[ERROR] ffmpeg/ffprobe not found in PATH.", file=sys.stderr)
+    if not shutil.which("ffmpeg"):
+        print("[ERROR] ffmpeg not found in PATH.", file=sys.stderr)
         sys.exit(2)
 
     sub = args.submission_dir
@@ -317,14 +349,22 @@ def main() -> None:
 
     scope = args.eval_scope
     if scope == "auto":
-        scope = m.get("eval_scope") or (
-            "open_heavy_lossless"
-            if m.get("system_id") in {"aptavatar_14b", "taomate_r1", "vidu_s3_pro", "custom_open"}
-            else "closed_full"
-        )
+        if m.get("eval_scope"):
+            scope = m["eval_scope"]
+        elif m.get("system_id") in {"aptavatar_14b", "taomate_r1", "vidu_s3_pro", "custom_open"}:
+            scope = "open_heavy_lossless"
+        elif m.get("system_id") == "beyond":
+            scope = "closed_modular"
+        elif m.get("system_id") == "nuance":
+            scope = "closed_e2e_only"
+        else:
+            scope = "closed_full"
 
     declared_failed = set(str(x) for x in (m.get("failed_cases") or []))
     is_open_heavy = scope == "open_heavy_lossless"
+    is_closed_modular = scope == "closed_modular"
+    is_closed_e2e_only = scope == "closed_e2e_only"
+    is_s2v_only_modular = is_closed_modular and m.get("frontend_profile") == "renderer_only_s2v"
     check_vis = not args.skip_visual_check
 
     # Mandatory manifests must exist — NO wrong fallback!
@@ -357,21 +397,26 @@ def main() -> None:
         if not ref_ok:
             structural_errors.append("missing_ref_persona_png_for_fixed_avatar")
 
-    # 1. F2F (no double-counting: check Core-30 in core tier, Full-100 in full tier)
-    f2f_ids = all100 if args.tier == "full" else c30
-    f2f_key = "f2f_full100" if args.tier == "full" else "f2f_core30"
-    f2f_specs = [{"id": cid, "require_audio": True, "min_dur_s": 3.0, "allow_idle_frozen": False} for cid in f2f_ids]
-    report["checks"][f2f_key] = check_cases(sub / "f2f_100", f2f_specs, declared_failed, check_visual=check_vis)
+    # 1. F2F (no double-counting: check Core-30 in core tier, Full-100 in full tier; N/A for closed_e2e_only)
+    if is_closed_e2e_only:
+        report["checks"]["f2f_passthrough"] = {"status": "N/A (closed_e2e_only platform; Sync-C/D & Face ID scored on e2e_conv)"}
+    else:
+        f2f_ids = all100 if args.tier == "full" else c30
+        f2f_key = "f2f_full100" if args.tier == "full" else "f2f_core30"
+        f2f_specs = [{"id": cid, "require_audio": True, "min_dur_s": 3.0, "allow_idle_frozen": False} for cid in f2f_ids]
+        report["checks"][f2f_key] = check_cases(sub / "f2f_100", f2f_specs, declared_failed, check_visual=check_vis)
 
     # 2. Listening 5x126s (min_dur_s = 120.0 protects [102-116s] VLM & [104-110s] Blind windows!)
+    #    Note: require_audio=True (>= -55 dB) is satisfied by muxing t=0-aligned driving user speech WAV
+    #    into p1..p5.mp4 while saving raw avatar RX separately to telemetry/p{i}_avatar_rx.wav.
     lst_specs = [
-        {"id": f"p{i}", "require_audio": True, "min_dur_s": 120.0, "allow_idle_frozen": is_open_heavy}
+        {"id": f"p{i}", "require_audio": True, "min_dur_s": 120.0, "allow_idle_frozen": (is_open_heavy or is_s2v_only_modular)}
         for i in range(1, 6)
     ]
     report["checks"]["listening_5x126s"] = check_cases(sub / "listening_5x126s", lst_specs, declared_failed, check_visual=check_vis)
 
-    # 3. Barge-In 1s/2s/5s & E2E Conversation (mandatory for closed_full / closed_modular; N/A for open_heavy_lossless)
-    if not is_open_heavy:
+    # 3. Barge-In 1s/2s/5s & E2E Conversation (mandatory for closed_full & closed_e2e_only; N/A for open_heavy_lossless & S2V-only closed_modular)
+    if not is_open_heavy and not is_s2v_only_modular:
         bi_specs = [
             {"id": cid, "require_audio": True, "min_dur_s": 5.0, "allow_idle_frozen": False}
             for cid in ("bargein_1s", "bargein_2s", "bargein_5s")
@@ -387,11 +432,15 @@ def main() -> None:
         if e2e_issues:
             structural_errors.extend(e2e_issues)
     else:
-        report["checks"]["barge_in"] = {"status": "N/A (renderer-only open model)"}
-        report["checks"]["e2e_conv"] = {"status": "N/A (renderer-only open model)"}
+        na_reason = "N/A (renderer-only S2V modular API)" if is_s2v_only_modular else "N/A (renderer-only open model)"
+        report["checks"]["barge_in"] = {"status": na_reason}
+        report["checks"]["e2e_conv"] = {"status": na_reason}
 
-    # 4. Long-180s
-    l180_specs = [{"id": "long_180s_zh", "require_audio": True, "min_dur_s": 170.0, "allow_idle_frozen": False}]
+    # 4. Long-180s (accept long_180s_en.mp4 when language_mode == "en_only_platform")
+    l180_id = "long_180s_en" if (m.get("language_mode") == "en_only_platform" and (sub / "long_180s/long_180s_en.mp4").is_file()) else (
+        "long_180s_en" if m.get("language_mode") == "en_only_platform" else "long_180s_zh"
+    )
+    l180_specs = [{"id": l180_id, "require_audio": True, "min_dur_s": 170.0, "allow_idle_frozen": False}]
     report["checks"]["long_180s"] = check_cases(sub / "long_180s", l180_specs, declared_failed, check_visual=check_vis)
     l180_ok, l180_issues = validate_long180_telemetry(sub / "long_180s/telemetry_180s.json")
     report["long_180s_telemetry_ok"] = l180_ok
@@ -399,9 +448,11 @@ def main() -> None:
     if not l180_ok and not is_open_heavy:
         structural_errors.extend(l180_issues)
 
-    # 5. StreamEval Human-55 (per-case audio_total_s duration & speaking require_audio=True!)
+    # 5. StreamEval Human-55 (per-case audio_total_s duration & speaking require_audio=True; N/A for closed_e2e_only)
     se_m = kit / "manifests/streameval_human_aligned_manifest.jsonl"
-    if se_m.is_file() and (args.tier == "full" or (sub / "streameval_human55").is_dir() and any((sub / "streameval_human55").glob("*.mp4"))):
+    if is_closed_e2e_only:
+        report["checks"]["streameval_human55"] = {"status": "N/A (closed_e2e_only platform without audio passthrough)"}
+    elif se_m.is_file() and (args.tier == "full" or (sub / "streameval_human55").is_dir() and any((sub / "streameval_human55").glob("*.mp4"))):
         se_specs = []
         for l in se_m.read_text(encoding="utf-8").splitlines():
             if not l.strip():
@@ -414,7 +465,7 @@ def main() -> None:
                 "id": cid,
                 "require_audio": is_speak,
                 "min_dur_s": max(0.8, round(0.85 * aud_s, 2)),
-                "allow_idle_frozen": (not is_speak and is_open_heavy),
+                "allow_idle_frozen": (not is_speak and (is_open_heavy or is_s2v_only_modular)),
             })
         report["checks"]["streameval_human55"] = check_cases(sub / "streameval_human55", se_specs, declared_failed, check_visual=check_vis)
 

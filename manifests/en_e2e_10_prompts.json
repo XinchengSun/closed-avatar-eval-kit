@@ -1,0 +1,116 @@
+{
+  "schema_version": "e2e_prompts/1.0",
+  "language": "en",
+  "prompts": [
+    {
+      "case_id": "e2e_en_01",
+      "language": "en",
+      "text": "Hi there, could you briefly describe what spring weather is usually like in San Francisco in two sentences?",
+      "audio_relpath": "stimuli/audio/e2e_en_01.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 6.553,
+      "rms_db": -19.72,
+      "sha256": "4ab8db41f85c43c47f642892c7019bcc4ba79a0193d287ab011295d7bb67516a"
+    },
+    {
+      "case_id": "e2e_en_02",
+      "language": "en",
+      "text": "If I only have one afternoon in Kyoto, which two walking spots would you recommend for photography?",
+      "audio_relpath": "stimuli/audio/e2e_en_02.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 6.217,
+      "rms_db": -20.16,
+      "sha256": "36874403f93d8185c24facfed665214a53ddf1f55c1eca26ee4a64624dca466e"
+    },
+    {
+      "case_id": "e2e_en_03",
+      "language": "en",
+      "text": "What is the main difference between drinking black coffee and green tea for staying focused in the morning?",
+      "audio_relpath": "stimuli/audio/e2e_en_03.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.654,
+      "rms_db": -19.8,
+      "sha256": "2d0f0aca695006d3e955ce7830e616a8210b1dec83d4afe6556d8b523af414ba"
+    },
+    {
+      "case_id": "e2e_en_04",
+      "language": "en",
+      "text": "I have been having trouble falling asleep lately. Could you share three simple bedtime habits that actually help?",
+      "audio_relpath": "stimuli/audio/e2e_en_04.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 6.623,
+      "rms_db": -19.74,
+      "sha256": "a0e34b7ee66c282dd291488357c6cbf80a97e5083a6b6b8687067678bf2cdfb6"
+    },
+    {
+      "case_id": "e2e_en_05",
+      "language": "en",
+      "text": "Could you explain in simple everyday language why a clear daytime sky appears blue to our eyes?",
+      "audio_relpath": "stimuli/audio/e2e_en_05.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.696,
+      "rms_db": -20.09,
+      "sha256": "d31fce5477e86e688bce32d054c323f3c82593ae4479434b1d2fe4e9a62e0b95"
+    },
+    {
+      "case_id": "e2e_en_06",
+      "language": "en",
+      "text": "What is a healthy and delicious dinner I can cook at home in under twenty minutes?",
+      "audio_relpath": "stimuli/audio/e2e_en_06.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 4.562,
+      "rms_db": -20.03,
+      "sha256": "e3b83447e65e5a5b20a0b0e2f49554eb9ed515eac103661acb0fbc1a0d53bc9c"
+    },
+    {
+      "case_id": "e2e_en_07",
+      "language": "en",
+      "text": "What practical items should a traveler pack before visiting a high-altitude mountain city?",
+      "audio_relpath": "stimuli/audio/e2e_en_07.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.421,
+      "rms_db": -19.82,
+      "sha256": "b392134378a85314d7f79af0c04ea262e8283a2d00394bd91ac4ea1a943d79d0"
+    },
+    {
+      "case_id": "e2e_en_08",
+      "language": "en",
+      "text": "In modern voice assistants, what is the difference between speech recognition and speech synthesis?",
+      "audio_relpath": "stimuli/audio/e2e_en_08.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.973,
+      "rms_db": -19.86,
+      "sha256": "46e0460866027d1acca43f943eab58b99d0edd67066d25eec89d860919b304ab"
+    },
+    {
+      "case_id": "e2e_en_09",
+      "language": "en",
+      "text": "What is a quick breathing technique I can use right before giving an important public talk?",
+      "audio_relpath": "stimuli/audio/e2e_en_09.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.305,
+      "rms_db": -19.95,
+      "sha256": "72717f1d90172498cb27b5f3d076c5ad47589f0035a3560ccf9667512ecf7fad"
+    },
+    {
+      "case_id": "e2e_en_10",
+      "language": "en",
+      "text": "Could you recommend one engaging popular science book for a daily train commute and tell me why?",
+      "audio_relpath": "stimuli/audio/e2e_en_10.wav",
+      "sr": 16000,
+      "ch": 1,
+      "dur_s": 5.649,
+      "rms_db": -19.42,
+      "sha256": "a587d56422e9fffa713e3ca7fa02aea9db51ca81d3bc43c90d10066c88d93538"
+    }
+  ]
+}

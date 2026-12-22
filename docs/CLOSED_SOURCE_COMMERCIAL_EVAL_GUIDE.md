@@ -1,75 +1,55 @@
-# 闭源商用实时数字人平台（5 家）API 调研、对接方式与真实预算测算指南（v1.1）
+# 闭源商用实时数字人平台（5 家）零浪费无头执行与预算手册（v1.2 — XHigh Neon 3 轮审校终版）
 
-> 面向外部/内部协作者的实战执行手册：覆盖 **Anam.ai**、**Beyond Presence (Genesis)**、**Tavus CVI**、**HeyGen LiveAvatar**、**Nuance Labs (Nuplex)** 5 个闭源商用平台的最新 API 入口、公平对比模式选择、音频透传格式与**按冻结题库实测时长精确核对的美元预算表**（2025–2026 公开官方定价口径）。
-
----
-
-## 1. 五大闭源商用平台总览与真实预算对比
-
-> **按冻结清单实测校验的精确时长基线**（含 15% 建连热身与重试缓冲）：
-> - **`F2F Core-30`**：精确音频总长 **`9.80 min`**（30 条，均值 `19.6 s`/条，区间 `8.15–38.04 s`）→ 计费约 **12 min**；
-> - **`F2F 剩余 70 条`**：精确音频总长 **`23.68 min`** → 全量 `F2F-100` 音频 `33.48 min`（计费约 **38–40 min**）；
-> - **`StreamEval Human-55`**：精确有效音频总长 **`9.00 min`**（`538.6 s`）→ 含多会话切换计费约 **12–15 min**；
-> - **`Listening 5×126s`**（`10.5 min`）+ **`E2E-10 对话`**（`~4 min`）+ **`Barge-In 3×`**（`~2 min`）+ **`Long-180s`**（`3.0 min`）≈ **22 min**；
-> - **Tier-1 视觉核心闭环**（`Core-30 + StreamEval-55 + 5×126s + E2E-10 + Barge-In + 180s`）≈ **46–52 计费分钟** *(注：拉取 `StreamEval Human-55` 素材需执行 `pull_eval_kit.sh --tier full`，仅 ~151 MB；验收时用 `verify_submission.py --tier core` 会自动一并验收 `streameval_human55/` 下已生成的 MP4)*；
-> - **Full 视觉全量**（再补 `F2F` 余下 70 条）≈ **75–85 计费分钟**；
-> - **⚠️ `AMC-452`（452 会话）真实体量警示**：仅用户原始音频总长就达 **`902.31 min`（15.04 小时）**！若全程开实时视频 WebRTC 跑完双向对话，总计费时长高达 **`1,500–2,000 min`**（单平台 `$270–$650+`）。因此 **AMC-452 强烈建议走纯语音大脑 API（关闭视频渲染，并在 `predictions.jsonl` 标 `"audio_brain_only": true`）**，或列为单独预算的 Tier-2 阶段！
-
-| 平台 (`system_id`) | 架构 / 传输 | 定制单图头像 & 55 题名额处理 | 音频直驱模式（测 `f2f_100/`） | 全栈对话模式（测 `e2e_conv/` & Table 3） | 2025–2026 官方定价与计费粒度 | **Tier-1 视觉闭环（~50m）** | **Full 视觉全量（~85m，不含 AMC）** |
-|---|---|---|---|---|---|---|---|
-| **Anam.ai** (`anam`) | 全栈 / WebRTC (`@anam-ai/js-sdk`, LiveKit, Pipecat) | ✅ 自定义 Persona/图（若受限走单图兜底） | ✅ **Audio Passthrough** (`enable_audio_passthrough=True`, PCM s16le 16 kHz) | ✅ 原生 4 阶段对话链路 | Free `$0` (30m, 有水印)；Starter `$12/mo` (50m, 超 `$0.16/m`)；**Explorer `$49/mo` (250m, 去水印, 3 并发, 按秒计费)** | **`$49`** *(去水印必选 Explorer)* | **`$49`** *(250m 含余量)* |
-| **Beyond Presence** (`beyond`) | **模块化视频 API (`*`)** / LiveKit (`livekit-plugins-bey`) | ✅ Build 档 1 自定义图（StreamEval 走单图兜底；或 Starter 多图） | ✅ **Speech-to-Video API** (`50 credits/min`) | ⚠️ 须挂载我方同款 `GPT-Live`/级联前端（并在 manifest 填 `frontend_profile`） | Free `€0` (~50 API m)；**Build `€15/mo`** (100 API m, 超 `€0.13/m`)；Starter `€50/mo` (400 API m) | **`€15` (~$16)** | **`€15–€50`** |
-| **Tavus CVI** (`tavus`) | 全栈 / Daily WebRTC (`pipecat-ai[tavus]`, LiveKit) | 主口径 `Fixed` 默认 Replica（+ `ref_persona.png`）；可选 `Image-to-Replica` 标 `custom` | ✅ **Echo Mode** (`pipeline_mode="echo"` + `conversation.echo` audio) | ✅ 原生 CVI 全栈 | Free `$0` (~25m)；**Starter `$59/mo`** (100m, 3 并发, 超 `~$0.31–0.37/m`)；6s 步进、单会话最低 30s | **`$59`** *(复用长会话防 30s 低消)* | **`$59–$65`** |
-| **HeyGen LiveAvatar** (`heygen`) | 全栈 + LITE / LiveKit (`@heygen/liveavatar-web-sdk`, Pipecat) | ✅ Custom Photo Avatar（受限时走单图兜底） | ✅ **LITE Mode** (`1 credit/min`, PCM s16le **24 kHz** Base64 WS) | ✅ **FULL Mode** (`2 credits/min`) | Free `10 credits`；**Essential `$99/mo`** (`1,100 credits` = 1,100 LITE m / 550 FULL m, `~$0.09/m` LITE) | **`$99`** | **`$99`** *(视觉全量仅用 ~120 cr)* |
-| **Nuance Labs** (`nuance`) | **原生全双工基座 (Nuplex)** / LiveKit (`@nuancelabs/js-sdk`) | ❌ 默认预设 (Emma / Nora) + `ref_persona.png` | ⚠️ 无自助外部 WAV 直驱（自然对话出片，标 `✅*`） | ✅ **核心对标**：原生全双工主动倾听、点头、自然打断 | `platform.nuancelabs.ai` 信用点预充（`$10–$1,000` 档，**按整秒计费**） | **`$20–$40`** | **`$30–$50`** |
-
-> **五家打包跑通全部视觉三表（含 `F2F-100` + `StreamEval-55` + `5×126s` + `Barge-In` + `180s`，不含视频版 AMC-452）真实总预算**：约 **`$250–$320`**（均月付开发档，测完停续费）。
+> 本手册已同步 `scripts/closed_eval/` 全部 6 个实测通过的无头 Python 脚本、11 处 `verify_submission.py` / `capture_closed_api_template.py` / `score_closed_submission.py` 补丁、29 个新增 SHA-256 冻结音频素材，并基于本机实装 SDK 源码（`anam==0.17.0`、`daily-python==0.40.0`、`livekit-plugins-bey`）100% 核实签名与端点。
 
 ---
 
-## 2. 逐平台精确接入要点与避坑清单
+## 1. 铁律：Phase 0 (`$0` Smoke Gate) vs. Phase 1 (Paid Production)
 
-### (1) Anam.ai（最推荐首测：按秒计费 + 16 kHz PCM 原生对齐 + 无水印）
-- `POST https://api.anam.ai/v1/auth/session-token`（`Authorization: Bearer $ANAM_API_KEY`）换取短时 Session Token；
-- **`f2f_100/`**：设 `enable_audio_passthrough=True`，按实时节拍推送 16 kHz PCM；
-- **`e2e_conv/` & Table 3**：关闭 passthrough 跑原生全栈对话；`Listening 5×126s` 务必注入统一静默倾听系统提示词（见 `THREE_TABLES_EXACT_BENCHMARK_SPEC.md` §5.1）；
-- **避坑**：**必须买 Explorer (`$49/mo`) 去除水印**，否则水印会直接污染 Face ID 与视觉评分。
+- **ZERO 水印 / ZERO 截断进论文**：Free / Sandbox 档**严禁用于产出任何最终论文格子**，仅作 Phase 0 冒烟门禁（验证鉴权、采样率、分片字节上限、口型起音、字幕采集、无水印、防断线）。
+- **无代理直连测试**：WebRTC 延迟/卡顿评测必须在无 Clash/HTTP 代理的干净直连网络执行，并在每条 telemetry JSON 中记录实测 `wan_rtt_ms`。
+- **双轨聆听混音（自动内置于 `common_recorder.py`）**：所有聆听任务（`T4 listening_5x126s`、`T3` 30 条聆听）均单独保存数字人原始回传音轨 `telemetry/<id>_avatar_rx.wav`（审校抢话/回声），同时将 `t=0` 对齐的驱动人声 WAV 混入 MP4（确保 `verify_submission.py >= -55 dB` 与本地 Qwen3-Omni 口径与开源基线 100% 一致）。
 
-### (2) Beyond Presence (`beyond` / Genesis 1080p)
-- 接入 LiveKit 插件 `@livekit/agents-plugin-bey` / `livekit-plugins-bey`；
-- **`f2f_100/`**：走 Speech-to-Video API（50 credits/min）直驱；
-- **`e2e_conv/` & Table 3**：严格挂载我方同款 `GPT-Live` / 级联前端并在 `run_manifest.json` 填写 `"frontend_profile": "native_s2s"` 或 `"cascaded"`；
-- **避坑**：每次录完立刻显式销毁 LiveKit Room，避免 5 分钟空闲超时空烧信用点。
+| 平台 (`system_id`) | Phase 0 (`$0` 免费门禁) | Phase 1 付费档位 & 会话切分上限 | 全量消耗（含 15% 冗余） | 费用 | 无头脚本 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Anam** (`anam`, Cara-4.1) | Free 30m 跑 `--mode smoke`（~2m）：验证 24kHz Passthrough + `end_sequence()` + 原生 `session.send_user_audio` 全栈中文 | **Explorer**（250m、去水印、单次 **10m 上限**、`F2F-100` 拆 **5** 会话、无限单图 Custom） | 86–105 min | **`$49`** | `scripts/closed_eval/run_closed_anam.py` |
+| **Beyond Presence** (`beyond`, Genesis*) | Free 25–50m 跑 `--mode smoke`（~1m）：`POST /v1/sessions` + LiveKit `DataStreamAudioOutput` (16kHz, `bey-avatar-agent`) | **Build**（100m、单次 **15m 上限**、`F2F-100` 拆 **3–4** 会话、`Fixed` 1080p、`renderer_only_s2v`）*备选 Starter €50* | 71–85 min | **`~$17`** *(€15)* | `scripts/closed_eval/run_closed_beyond.py` |
+| **Tavus CVI** (`tavus`, Phoenix/PAL) | Free 20–25m 跑 `--mode smoke`（~3m）：`daily-python==0.40.0` Echo 16kHz **70ms 分片 (`<3.7KB < 4096B`)** + `done: true` + PAL | **Builder**（175m、去水印、单次 **15m/900s 上限**、`Fixed`、`StreamEval-55` 合 **2** 会话破 30s 低消） | 82–98 min | **`$59`** *(Core-30 Starter `$22`)* | `scripts/closed_eval/run_closed_tavus.py` |
+| **HeyGen LiveAvatar** (`heygen`) | ① `--mode sandbox`（**0 积分**）全调通 LITE WS 24kHz Base64 ≤1MB；② `--mode smoke`（2 Free 积分）；③ **升 Essential 后必跑 `--mode keepalive-gate`（130s `session.keep_alive` 45s 保活验证）** | **Essential**（1,100 cr、去水印、单次 **20m 上限**、LITE 1cr/m、FULL 2cr/m；锁定 `Custom 720p` 或 `Fixed 1080p`） | 109–145 cr | **`$99`** | `scripts/closed_eval/run_closed_heygen.py` |
+| **Nuance Labs** (`nuance`, Nuplex 1.0) | ① `$0` 注册 `platform.nuancelabs.ai` 验自助 `nk_`（排队则直接砍）；② 充 `$10` 跑 `--mode smoke`（`$0.05` 英文闭环） | **Prepaid**（`$10` = 100m 按秒计费、`closed_e2e_only`、`en_only_platform`、`Fixed`） | 35–42 min | **`$10`** *(可选)* | `scripts/closed_eval/run_closed_nuance.py` |
 
-### (3) Tavus CVI（Phoenix 系列）
-- **`f2f_100/`（Echo Mode）**：先 `POST https://tavusapi.com/v2/pals`（`{"pipeline_mode": "echo"}`），再 `POST /v2/conversations`，经 Daily `sendAppMessage` 发 `event_type: "conversation.echo"`（`modality: "audio"`）；
-- **省钱必看**：Tavus 单次会话有 **30 秒最低消费**！跑 `F2F Core-30` / `Full-100` 与 `StreamEval` 短音频时，**务必复用同一条长连接会话顺序注入多条音频（中间留 2 秒静默切片点）**，不要每条新建会话，可立省 **50%–60% 分钟数**！
-
-### (4) HeyGen LiveAvatar（原 Interactive Avatar 正式版）
-- 接口 `https://api.liveavatar.com`（`X-API-KEY`）：`POST /v1/sessions/token` → `POST /v1/sessions/start`；
-- **`f2f_100/`**：`"mode": "LITE"`, `"video_settings": {"quality": "high", "encoding": "H264"}`，**严格无损升频至 24 kHz s16le mono**（`ffmpeg -i in.wav -ar 24000 -ac 1 -f s16le`）按 ~1s/包推 WebSocket；
-- **`e2e_conv/` & Table 3**：切换 `"mode": "FULL"` 采集原生对话、倾听与打断。
-
-### (5) Nuance Labs（Nuplex 全双工引擎：Emma / Nora）
-- 注册 `platform.nuancelabs.ai` 充值信用点，通过 `@nuancelabs/js-sdk` 接 LiveKit 录制；
-- **语言与口径说明**：若账号仅支持英文，请在 `run_manifest.json` 设 `"language_mode": "en_only_platform"`，使用冻结 `stimuli/audio/en_15s_16k.wav`（前 3.000s）跑打断、标准英文 10 问跑 `e2e_conv/`，首帧正脸保存 `ref_persona.png`，`Render TTFF` 标 `N/A`（仅报真实全双工 `E2E Resp.`）。
+- **预算总计**：3 平台最高性价比 MVP = **`$76`**（Anam+Beyond+Nuance）；3 平台零排队 MVP = **`$125`**（Anam+Beyond+Tavus）；5 平台全 160 格 = **`$234–$271`**（全部排除视频计费版 `AMC-452`，立省 `$500–$750+`）。
 
 ---
 
-## 3. 推荐实测顺序与一键验收命令
+## 2. 论文三表口径强制规则（已同步 `7_our_appended_assets.tex`）
 
-1. **Anam Explorer (`$49`)** → 跑通全流程模板；
-2. **Beyond Presence (`€15–€50`)** → 挂我方前端验模块化对齐；
-3. **Tavus CVI (`$59`) & HeyGen LiveAvatar (`$99`)** → 注意 Tavus 复用长会话、HeyGen LITE 升频 24 kHz；
-4. **Nuance Labs (`$20–$40`)** → 重点拿满 Table 2 E2E 与 Table 3 全双工倾听/打断硬指标。
+1. **Table 2 `Chunk (s)`**：全部 5 家云端 WebRTC API 均为 **`N/A`**（WebRTC 播放平滑缓冲掩盖服务端真实分块）。
+2. **Table 2 `Render TTFF`**：热连接下严禁用 `t_first_video_ms - t_request_sent_ms`，统一使用 `detect_warm_onset()`（`min(t_rx_audio_onset, t_lip_roi_onset > base+3σ) - t_tx_first_audio_chunk`），附注实测 `wan_rtt_ms`。
+3. **Beyond Presence (`*`)**：`eval_scope="closed_modular"` + `frontend_profile="renderer_only_s2v"` + `avatar_mode="fixed"`；`Voice ID / WER / E2E Resp. / Barge-In / AMC-452` 全部 **`N/A`**。
+4. **Nuance Labs (`Nuplex 1.0`)**：`eval_scope="closed_e2e_only"` + `language_mode="en_only_platform"`；无音频直驱，`StreamEval` 与 `Render TTFF` 为 **`N/A`**，`Sync-C/D` 与 `Face ID (^r)` 在 `e2e_conv/` 英文回复上评测；`long_180s_en.mp4` 采用 4 段冻结英文故事 prompt 每 ~45s 注入维持连续 185s；`listening_5x126s` 轮换 stock 形象（Mira/Emma/Nora）跑 5 次 126s 填 `p1..p5.mp4`。
 
-每完成一家平台立即执行严格质检并打包回传（将 `.tar.gz` 发回评测组统一出分）：
+---
+
+## 3. 一键执行与验收命令
+
 ```bash
-python3 scripts/verify_submission.py \
-  --submission-dir ./submissions/<system_id> \
-  --kit-dir ./eval_ws \
-  --eval-scope closed_full \
-  --tier core
+# 0. 运行零成本全链路自检（无需 API Key，$0）
+python3 scripts/closed_eval/test_closed_eval_e2e.py
 
-bash scripts/pack_submission.sh ./submissions/<system_id> ./eval_ws closed_full core
+# 1. Phase 0 免费冒烟门禁（示例：Anam / HeyGen Sandbox）
+python3 scripts/closed_eval/run_closed_anam.py   --mode smoke   --kit-dir . --out-dir ./submissions/anam_smoke
+python3 scripts/closed_eval/run_closed_heygen.py --mode sandbox --kit-dir . --out-dir ./submissions/heygen_sandbox
+
+# 2. Phase 1 付费正式采样（自动断点续跑 + BudgetGuard 预算熔断）
+python3 scripts/closed_eval/run_closed_anam.py   --mode prod --tier full --kit-dir . --out-dir ./submissions/anam
+python3 scripts/closed_eval/run_closed_beyond.py --mode prod --tier full --kit-dir . --out-dir ./submissions/beyond
+python3 scripts/closed_eval/run_closed_tavus.py  --mode prod --tier full --kit-dir . --out-dir ./submissions/tavus
+python3 scripts/closed_eval/run_closed_heygen.py --mode keepalive-gate --kit-dir . --out-dir ./submissions/heygen_ka
+python3 scripts/closed_eval/run_closed_heygen.py --mode prod --tier full --avatar-mode custom --kit-dir . --out-dir ./submissions/heygen
+python3 scripts/closed_eval/run_closed_nuance.py --mode prod --kit-dir . --out-dir ./submissions/nuance
+
+# 3. 硬门禁验收 + 打包回传
+python3 scripts/verify_submission.py --submission-dir ./submissions/<system_id> --kit-dir . --tier full
+bash scripts/pack_submission.sh ./submissions/<system_id> . auto full
 ```
