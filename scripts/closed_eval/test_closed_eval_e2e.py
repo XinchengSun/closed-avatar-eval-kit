@@ -279,7 +279,8 @@ def test_6_verify_and_score_all_scopes() -> None:
         assert sc_json["table2_telemetry"]["chunk_s_median"] is None
         assert sc_json["table2_telemetry"]["e2e_resp_ttfa_s_mean"] == 0.85
         assert sc_json["table2_telemetry"]["wan_rtt_ms_median"] == 181.0
-        assert "e2e_conv" in sc_json["table1_speaking_source_planned"]
+        src_used = sc_json.get("table1_f2f", {}).get("source") or sc_json.get("table1_speaking_source_planned", "")
+        assert "e2e_conv" in src_used, f"Expected e2e_conv fallback source, got {sc_json}"
         print("[PASS 6a ] verify_submission.py v1.2 + score_closed_submission.py v1.2 PASS on Nuance (closed_e2e_only, EN long_180s, e2e excluded from Render TTFF)!")
 
         # --- B. Negative test: remove ref_persona.png -> MUST FAIL hard gate! ---

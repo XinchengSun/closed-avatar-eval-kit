@@ -152,10 +152,7 @@ class TavusDailySession:
             def on_participant_joined(self, participant: dict[str, Any]) -> None:
                 pid = participant.get("id")
                 if pid and not participant.get("info", {}).get("isLocal"):
-                    parent.remote_id = pid
-                    parent.client.set_video_renderer(pid, parent._on_video, color_format="RGB")
-                    parent.client.set_audio_renderer(pid, parent._on_audio, sample_rate=ECHO_SR, channels=1)
-                    parent.remote_ready.set()
+                    parent._attach_remote(pid)
 
             def on_app_message(self, message: Any, sender: str) -> None:
                 if isinstance(message, dict):
@@ -169,12 +166,25 @@ class TavusDailySession:
         self.handler = _Handler()
         self.client = daily.CallClient(event_handler=self.handler)
 
+    def _attach_remote(self, pid: str) -> None:
+        if self.remote_id == pid:
+            return
+        self.remote_id = pid
+        self.client.set_video_renderer(pid, self._on_video, video_source="camera", color_format="RGB")
+        self.client.set_audio_renderer(pid, self._on_audio, audio_source="microphone", sample_rate=ECHO_SR)
+        self.remote_ready.set()
+
     def _on_video(self, participant_id: str, frame: Any, video_source: str) -> None:
         arr = np.frombuffer(frame.buffer, dtype=np.uint8).reshape((frame.height, frame.width, 3))
         self.recorder.push_video_frame(arr, ts_ms=now_ms())
 
     def _on_audio(self, participant_id: str, audio: Any, audio_source: str) -> None:
-        self.recorder.push_audio_chunk(bytes(audio.audio_frames), sr=int(audio.sample_rate or ECHO_SR), ts_ms=now_ms())
+        raw = bytes(audio.audio_frames)
+        n_ch = int(getattr(audio, "num_channels", 1) or 1)
+        if n_ch > 1 and raw:
+            arr = np.frombuffer(raw, dtype=np.int16).reshape(-1, n_ch).mean(axis=1).astype(np.int16)
+            raw = arr.tobytes()
+        self.recorder.push_audio_chunk(raw, sr=int(audio.sample_rate or ECHO_SR), ts_ms=now_ms())
 
     def join(self, timeout_s: float = 25.0) -> None:
         joined = threading.Event()
@@ -197,6 +207,14 @@ class TavusDailySession:
         )
         if not joined.wait(timeout=timeout_s) or err_box:
             raise RuntimeError(f"Daily join failed: {err_box or 'timeout'}")
+        # Attach immediately if replica was already in the room before join completed
+        try:
+            parts = self.client.participants() or {}
+            for pid, pinfo in parts.items():
+                if pid != "local" and isinstance(pinfo, dict) and not pinfo.get("info", {}).get("isLocal"):
+                    self._attach_remote(pid)
+        except Exception:
+            pass
         if not self.remote_ready.wait(timeout=timeout_s):
             raise RuntimeError("Timed out waiting for Tavus replica participant to join Daily room")
 

@@ -66,6 +66,7 @@ from common_recorder import (  # noqa: E402
 
 LIVEAVATAR_HOST = "api.liveavatar.com"
 LIVEAVATAR_BASE = "https://api.liveavatar.com/v1"
+SANDBOX_WAYNE_AVATAR_ID = "dd73ea75-1218-4ef3-92ce-606d5f7fbc0a"
 LITE_SR = 24000
 LITE_MAX_B64_BYTES = 950_000  # Strictly under 1 MB WS frame cap!
 KEEPALIVE_INTERVAL_S = 45.0
@@ -442,7 +443,7 @@ async def async_main(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Cannot reach {LIVEAVATAR_HOST} directly!")
 
     api_key = os.environ.get("LIVEAVATAR_API_KEY")
-    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID")
+    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID") or (SANDBOX_WAYNE_AVATAR_ID if args.mode == "sandbox" else None)
     if not api_key or not avatar_id:
         raise RuntimeError("Missing env vars: LIVEAVATAR_API_KEY, LIVEAVATAR_AVATAR_ID.")
 
