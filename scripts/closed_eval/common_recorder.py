@@ -244,8 +244,19 @@ def detect_warm_onset(
                 t_lip_onset = ts_ms
                 break
 
-    candidates = [x for x in (t_audio_onset, t_lip_onset) if x is not None]
-    t_onset = min(candidates) if candidates else None
+    # Prefer sustained RX audio onset as primary warm-session Render TTFF anchor (immune to idle blinks/head sway!).
+    # Only allow lip-ROI onset to win when audio onset is missing OR within 250ms before audio onset
+    # (and strictly >= 150ms after t_tx_first_chunk_ms to reject pre-speech idle movements).
+    t_onset: float | None = None
+    if t_audio_onset is not None and t_lip_onset is not None:
+        if (t_lip_onset - t_tx_first_chunk_ms) >= 150.0 and (t_audio_onset - t_lip_onset) <= 250.0:
+            t_onset = min(t_audio_onset, t_lip_onset)
+        else:
+            t_onset = t_audio_onset
+    elif t_audio_onset is not None:
+        t_onset = t_audio_onset
+    elif t_lip_onset is not None and (t_lip_onset - t_tx_first_chunk_ms) >= 150.0:
+        t_onset = t_lip_onset
     ttff_ms = round(max(0.0, t_onset - t_tx_first_chunk_ms), 2) if t_onset is not None else None
     return {
         "t_tx_first_chunk_ms": round(t_tx_first_chunk_ms, 2),
@@ -338,9 +349,10 @@ class MediaStreamRecorder:
         if not frames:
             raise RuntimeError("No video frames captured inside recording window")
 
-        h, w = frames[0][1].shape[:2]
-        # Ensure even dimensions for yuv420p
-        ew, eh = w - (w % 2), h - (h % 2)
+        # Use max resolution observed in window (handles WebRTC bitrate ramp-up, e.g. 640x356 -> 1280x714!)
+        max_h = max(rgb.shape[0] for _, rgb in frames)
+        max_w = max(rgb.shape[1] for _, rgb in frames)
+        ew, eh = max_w - (max_w % 2), max_h - (max_h % 2)
         span_s = max(0.04, (frames[-1][0] - frames[0][0]) / 1000.0) if len(frames) >= 2 else (1.0 / self.target_fps)
         eff_fps = max(10.0, min(60.0, (len(frames) - 1) / span_s)) if len(frames) >= 2 else self.target_fps
 
@@ -362,10 +374,13 @@ class MediaStreamRecorder:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             raw_v = td_p / "video.raw"
+            from PIL import Image
+
             with open(raw_v, "wb") as f:
                 for _, rgb in frames:
                     if rgb.shape[0] != eh or rgb.shape[1] != ew:
-                        f.write(rgb[:eh, :ew, :].tobytes())
+                        resized = np.asarray(Image.fromarray(rgb).resize((ew, eh), Image.BILINEAR), dtype=np.uint8)
+                        f.write(resized.tobytes())
                     else:
                         f.write(rgb.tobytes())
 

@@ -278,7 +278,8 @@ def run_echo_batch(
     t0 = time.monotonic()
     try:
         sess.join()
-        time.sleep(1.2)
+        # Allow 4.0s WebRTC bitrate ramp-up so resolution stabilizes (e.g. 640x356 -> 1280x714) before clip 1!
+        time.sleep(4.0)
         if not ref_png.is_file():
             sess.recorder.save_ref_persona_png(ref_png)
         for cid, wav_p, out_mp4, out_tel in pending:
