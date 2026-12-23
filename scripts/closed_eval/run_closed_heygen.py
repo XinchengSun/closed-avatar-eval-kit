@@ -333,6 +333,8 @@ async def run_full_mode_session(
     room = rtc.Room()
     recorder = MediaStreamRecorder(target_fps=25.0, rx_audio_sr=LITE_SR)
     transcripts: list[str] = []
+    transcript_evt = asyncio.Event()
+    speak_done_evt = asyncio.Event()
     stop_evt = asyncio.Event()
     track_tasks: list[asyncio.Task[Any]] = []
     video_ready = asyncio.Event()
@@ -362,8 +364,12 @@ async def run_full_mode_session(
     def _on_data(dp: Any) -> None:
         try:
             msg = json.loads(bytes(dp.data).decode("utf-8"))
-            if msg.get("event_type") in ("avatar.transcription", "agent.transcription") and msg.get("text"):
+            et = msg.get("event_type")
+            if et in ("avatar.transcription", "agent.transcription") and msg.get("text"):
                 transcripts.append(str(msg["text"]))
+                transcript_evt.set()
+            elif et in ("avatar.speak_ended", "agent.speak_ended"):
+                speak_done_evt.set()
         except Exception:
             pass
 
@@ -405,7 +411,7 @@ async def run_full_mode_session(
         await asyncio.sleep(1.2)
         if not ref_png.is_file():
             recorder.save_ref_persona_png(ref_png)
-        await body_coro(recorder, _stream_mic, transcripts)
+        await body_coro(recorder, _stream_mic, transcripts, transcript_evt, speak_done_evt)
     finally:
         stop_evt.set()
         ka_task.cancel()
@@ -537,12 +543,19 @@ async def async_main(args: argparse.Namespace) -> None:
             out_tel = args.out_dir / f"e2e_conv/telemetry/{cid}.json"
             if ledger.is_done(f"e2e:{cid}", out_mp4):
                 continue
-            async def _one_e2e(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str], _p: dict = p, _mp4: Path = out_mp4, _tel: Path = out_tel, _cid: str = cid) -> None:
+            async def _one_e2e(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str], tr_evt: asyncio.Event, sd_evt: asyncio.Event, _p: dict = p, _mp4: Path = out_mp4, _tel: Path = out_tel, _cid: str = cid) -> None:
                 await asyncio.sleep(1.0)
                 recorder.reset()
+                tr_evt.clear()
+                sd_evt.clear()
                 prev_n = len(transcripts)
                 t_tx, t_utter_end, dur_s = await stream_mic(args.kit_dir / _p["audio_relpath"])
-                await asyncio.sleep(12.0)
+                # Wait up to 24s for avatar.transcription (arrives right after avatar finishes speaking)
+                try:
+                    await asyncio.wait_for(tr_evt.wait(), timeout=24.0)
+                    await asyncio.sleep(0.8)
+                except asyncio.TimeoutError:
+                    pass
                 t_end = now_ms()
                 onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_utter_end)
                 enc = recorder.finalize_mp4(_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
@@ -565,7 +578,7 @@ async def async_main(args: argparse.Namespace) -> None:
             await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _one_e2e, is_sandbox=True)
             await asyncio.sleep(1.5)
     elif "t2" in sel_tasks:
-      async def _e2e_body(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str]) -> None:
+      async def _e2e_body(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str], tr_evt: asyncio.Event, sd_evt: asyncio.Event) -> None:
         for p in prompts:
             cid = p["case_id"]
             out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
@@ -573,9 +586,15 @@ async def async_main(args: argparse.Namespace) -> None:
             if ledger.is_done(f"e2e:{cid}", out_mp4):
                 continue
             recorder.reset()
+            tr_evt.clear()
+            sd_evt.clear()
             prev_n = len(transcripts)
             t_tx, t_utter_end, dur_s = await stream_mic(args.kit_dir / p["audio_relpath"])
-            await asyncio.sleep(10.0)
+            try:
+                await asyncio.wait_for(tr_evt.wait(), timeout=24.0)
+                await asyncio.sleep(0.8)
+            except asyncio.TimeoutError:
+                pass
             t_end = now_ms()
             onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_utter_end)
             enc = recorder.finalize_mp4(out_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
@@ -625,7 +644,7 @@ async def async_main(args: argparse.Namespace) -> None:
         if ledger.is_done(f"listening:{cid}", out_mp4):
             continue
 
-        async def _listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str]) -> None:
+        async def _listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any) -> None:
             t_s, t_e, _ = await stream_mic(listen_wav)
             await asyncio.sleep(0.5)
             enc = recorder.finalize_mp4(
@@ -659,7 +678,7 @@ async def async_main(args: argparse.Namespace) -> None:
          out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
          trial_box: list[TurnTelemetry] = []
 
-         async def _bi_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str]) -> None:
+         async def _bi_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any) -> None:
              t_req, t_trig_end, _ = await stream_mic(trig_wav)
              t_asst_onset = None
              deadline = time.monotonic() + 8.0
@@ -712,7 +731,7 @@ async def async_main(args: argparse.Namespace) -> None:
         ]
         await run_lite_ws_batch(api_key, avatar_id, False, spk_batch, "streameval", ref_png, net["wan_rtt_ms"], budget, ledger)
 
-        async def _se_listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str]) -> None:
+        async def _se_listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any) -> None:
             for r in listening:
                 cid = r["case_id"].replace(".", "_")
                 out_mp4 = args.out_dir / f"streameval_human55/{cid}.mp4"

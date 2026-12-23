@@ -230,18 +230,22 @@ class TavusDailySession:
         if not self.remote_ready.wait(timeout=timeout_s):
             raise RuntimeError("Timed out waiting for Tavus replica participant to join Daily room")
 
-    def send_echo_wav(self, wav_path: Path) -> tuple[float, float, float]:
+    def send_echo_wav(self, wav_path: Path, segment_s: float = 25.0) -> tuple[float, float, float]:
+        """Push 16kHz Echo audio in 70ms chunks; splits long clips (>30s) into ~25s inference_id segments so Tavus streams continuously with low A/V drift."""
         pcm16, dur_s = resample_wav_to_pcm16(wav_path, ECHO_SR)
         chunks = slice_pcm_chunks(
             pcm16, sr=ECHO_SR, chunk_ms=ECHO_CHUNK_MS,
             max_b64_json_bytes=DAILY_APP_MSG_HARD_CAP, json_envelope_overhead=320,
         )
+        chunks_per_seg = max(1, int(round(segment_s * 1000.0 / ECHO_CHUNK_MS))) if dur_s > 35.0 else len(chunks)
         inf_id = f"inf_{uuid.uuid4().hex[:10]}"
         t_tx_first = now_ms()
         for idx, ch in enumerate(chunks):
-            is_last = idx == len(chunks) - 1
-            msg = build_echo_payload(self.conv_id, inf_id, ch, done=is_last)
+            seg_end = ((idx + 1) % chunks_per_seg == 0) or (idx == len(chunks) - 1)
+            msg = build_echo_payload(self.conv_id, inf_id, ch, done=seg_end)
             self.client.send_app_message(msg)
+            if seg_end and idx < len(chunks) - 1:
+                inf_id = f"inf_{uuid.uuid4().hex[:10]}"
             target = t_tx_first + (idx + 1) * ECHO_CHUNK_MS
             slp = (target - now_ms()) / 1000.0
             if slp > 0:
