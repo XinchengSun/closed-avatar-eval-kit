@@ -268,6 +268,7 @@ async def run_s2v_session_batch(
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
     f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)
+    se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "beyond",
         "eval_scope": "closed_modular",
@@ -275,12 +276,22 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "avatar_mode": "fixed",
         "mode": args.mode,
         "tier": args.tier,
+        "tasks": args.tasks,
         "endpoint": "POST https://api.bey.dev/v1/sessions + LiveKit DataStreamAudioOutput (16kHz)",
         "f2f_cases": len(f2f_ids),
         "f2f_sessions_under_15m_cap": len(f2f_sessions),
+        "listening_cases": 0 if args.mode == "smoke" else (1 if args.tier == "compact" else 5),
         "e2e_bargein_amc": "N/A (pure S2V renderer)",
-        "streameval_batching": "2 sessions (1 speaking ~3m + 1 idle listening ~9m)" if args.tier == "full" else "skipped in core",
-        "est_minutes": "1 min (Free $0)" if args.mode == "smoke" else ("45 min" if args.tier == "core" else "71–85 min (Build €15 / 100m)"),
+        "streameval_cases": f"{len(se_spk)} speaking + {len(se_lst)} idle listening" if se_spk else "skipped in core",
+        "est_minutes": (
+            "1 min (Free $0)"
+            if args.mode == "smoke"
+            else (
+                "13–15 min (1 Free account + overseas node ~$2)"
+                if args.tier == "compact"
+                else ("45 min (1–2 Free accounts)" if args.tier == "core" else "55–75 min (2–3 Free accounts)")
+            )
+        ),
     }
 
 
@@ -311,46 +322,55 @@ async def async_main(args: argparse.Namespace) -> None:
     ref_png = args.out_dir / "ref_persona.png"
     avatar_id = args.avatar_id or EGE_STOCK_AVATAR_ID
 
+    sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
+
     # T1: F2F Passthrough (4 sessions < 810s under 15-min Build cap)
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
-    for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)):
-        print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips")
-        batch = [
-            (
-                cid,
-                args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav",
-                args.out_dir / f"f2f_100/{cid}.mp4",
-                args.out_dir / f"f2f_100/telemetry/{cid}.json",
-                False,
-            )
-            for cid in batch_ids
-        ]
-        await run_s2v_session_batch(bey_key, lk_url, lk_key, lk_secret, avatar_id, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
+    if args.f2f_range and "-" in args.f2f_range:
+        lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
+        f2f_ids = f2f_ids[max(0, lo - 1):hi]
+    if "t1" in sel_tasks:
+        for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)):
+            print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips")
+            batch = [
+                (
+                    cid,
+                    args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav",
+                    args.out_dir / f"f2f_100/{cid}.mp4",
+                    args.out_dir / f"f2f_100/telemetry/{cid}.json",
+                    False,
+                )
+                for cid in batch_ids
+            ]
+            await run_s2v_session_batch(bey_key, lk_url, lk_key, lk_secret, avatar_id, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
 
     if args.mode == "smoke":
         print(f"[SMOKE PASS] Beyond Phase 0 completed! Total est billed: {ledger.total_billed_min()} min.")
         return
 
-    # T4: Listening 5x126s (S2V Idle, dual-track muxed)
-    stock_ids = [x.strip() for x in args.listening_avatar_ids.split(",") if x.strip()] if args.listening_avatar_ids else [avatar_id]
-    for i in range(1, 6):
-        av_i = stock_ids[(i - 1) % len(stock_ids)]
-        await run_s2v_session_batch(
-            bey_key, lk_url, lk_key, lk_secret, av_i,
-            [(f"p{i}", args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav", args.out_dir / f"listening_5x126s/p{i}.mp4", args.out_dir / f"listening_5x126s/telemetry/p{i}.json", True)],
-            "listening_126s", ref_png, net["wan_rtt_ms"], budget, ledger,
-        )
+    # T4: Listening (compact: p1; core/full: p1..p5; S2V Idle, dual-track muxed)
+    if "t4" in sel_tasks:
+        listen_n = 1 if args.tier == "compact" else 5
+        stock_ids = [x.strip() for x in args.listening_avatar_ids.split(",") if x.strip()] if args.listening_avatar_ids else [avatar_id]
+        for i in range(1, listen_n + 1):
+            av_i = stock_ids[(i - 1) % len(stock_ids)]
+            await run_s2v_session_batch(
+                bey_key, lk_url, lk_key, lk_secret, av_i,
+                [(f"p{i}", args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav", args.out_dir / f"listening_5x126s/p{i}.mp4", args.out_dir / f"listening_5x126s/telemetry/p{i}.json", True)],
+                "listening_126s", ref_png, net["wan_rtt_ms"], budget, ledger,
+            )
 
     # T6: Long-180s
-    await run_s2v_session_batch(
-        bey_key, lk_url, lk_key, lk_secret, avatar_id,
-        [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json", False)],
-        "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
-    )
+    if "t6" in sel_tasks:
+        await run_s2v_session_batch(
+            bey_key, lk_url, lk_key, lk_secret, avatar_id,
+            [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json", False)],
+            "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
+        )
 
-    # T3: StreamEval Human-55 (2 batched sessions: 25 speaking + 30 idle listening)
-    if args.tier == "full":
-        speaking, listening = load_streameval_cases(args.kit_dir)
+    # T3: StreamEval (compact: 6 speaking + 6 idle listening; full: 25 speaking + 30 idle listening)
+    if args.tier in ("compact", "full") and "t3" in sel_tasks:
+        speaking, listening = load_streameval_cases(args.kit_dir, args.tier)
         spk_batch = [
             (r["case_id"].replace(".", "_"), args.kit_dir / r["audio_relpaths"][0], args.out_dir / f"streameval_human55/{r['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{r['case_id'].replace('.', '_')}.json", False)
             for r in speaking
@@ -368,7 +388,9 @@ async def async_main(args: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Beyond Presence Genesis* S2V Headless Zero-Waste Runner")
     ap.add_argument("--mode", choices=["smoke", "prod"], default="smoke")
-    ap.add_argument("--tier", choices=["core", "full"], default="full")
+    ap.add_argument("--tier", choices=["compact", "core", "full"], default="full")
+    ap.add_argument("--tasks", default="all", help="Comma-separated subset: t1,t3,t4,t6 or all")
+    ap.add_argument("--f2f-range", default="", help="Optional 1-indexed inclusive slice of F2F cases, e.g. 1-15")
     ap.add_argument("--kit-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--avatar-id", default=EGE_STOCK_AVATAR_ID)

@@ -1,0 +1,17 @@
+# Core dependencies shared by all 5 headless closed-source evaluation runners
+numpy>=1.24
+Pillow>=10.0
+aiohttp>=3.9
+requests>=2.31
+websockets>=12.0
+
+# Platform SDKs (install only what you need, or install all below)
+# Tavus CVI (Daily WebRTC):
+daily-python>=0.40.0
+# HeyGen LiveAvatar / Nuance Labs / Beyond Presence (LiveKit RTC):
+livekit>=1.0.0
+livekit-api>=1.0.0
+# Anam Cara-4.1:
+anam>=0.17.0
+# Beyond Presence optional helper:
+livekit-plugins-bey>=0.1.0

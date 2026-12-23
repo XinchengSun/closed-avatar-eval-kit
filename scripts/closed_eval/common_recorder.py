@@ -515,32 +515,102 @@ def chunk_cases_by_duration(
     return batches
 
 
+def load_compact_manifest(kit_dir: Path) -> dict[str, Any]:
+    p = kit_dir / "manifests/compact_closed_manifest.json"
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return {
+        "f2f_core15_ids": [
+            "F2F001", "F2F004", "F2F007", "F2F011", "F2F014",
+            "F2F017", "F2F021", "F2F024", "F2F027", "F2F030",
+            "F2F033", "F2F036", "F2F039", "F2F043", "F2F047",
+        ],
+        "e2e_turn_count": 6,
+        "streameval_speaking_base_ids": ["061", "076", "141", "143", "146", "152"],
+        "streameval_listening_base_ids": ["021", "036", "103", "024", "106", "112"],
+        "listening_faces_fixed": ["p1"],
+        "listening_faces_custom": ["p1", "p2"],
+        "heygen_free_window_duration_s": 115.0,
+    }
+
+
+def parse_selected_tasks(tasks_arg: str) -> set[str]:
+    if not tasks_arg or tasks_arg.strip().lower() == "all":
+        return {"t1", "t2", "t3", "t4", "t5", "t6"}
+    return {t.strip().lower() for t in tasks_arg.split(",") if t.strip()}
+
+
 def load_f2f_ids(kit_dir: Path, tier: str) -> list[str]:
+    if tier == "compact":
+        return list(load_compact_manifest(kit_dir)["f2f_core15_ids"])
     if tier == "core":
         p = kit_dir / "manifests/core30_ids.txt"
         return [l.strip() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
     return [f"F2F{i:03d}" for i in range(1, 101)]
 
 
-def load_streameval_cases(kit_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _resolve_streameval_row_assets(kit_dir: Path, row: dict[str, Any]) -> dict[str, Any]:
+    """Ensure portrait_relpath & concatenated audio_relpaths exist for every StreamEval row."""
+    cid_slug = row["case_id"].replace(".", "_")
+    case_dir = kit_dir / "stimuli/streameval_human55" / cid_slug
+    row = dict(row)
+    if not row.get("portrait_relpath"):
+        row["portrait_relpath"] = f"stimuli/streameval_human55/{cid_slug}/portrait.jpg"
+    if not row.get("audio_relpaths"):
+        if case_dir.is_dir():
+            wavs = sorted(w for w in case_dir.glob("audio_*.wav") if not w.name.startswith("_"))
+            if len(wavs) == 1:
+                row["audio_relpaths"] = [str(wavs[0].relative_to(kit_dir))]
+            elif len(wavs) > 1:
+                concat_p = case_dir / "_concat.wav"
+                if not concat_p.is_file():
+                    pcm_all = bytearray()
+                    sr_ref = 24000
+                    for w in wavs:
+                        pcm_i, _ = resample_wav_to_pcm16(w, sr_ref)
+                        pcm_all.extend(pcm_i)
+                    with wave.open(str(concat_p), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr_ref)
+                        wf.writeframes(bytes(pcm_all))
+                row["audio_relpaths"] = [str(concat_p.relative_to(kit_dir))]
+            else:
+                row["audio_relpaths"] = [f"stimuli/streameval_human55/{cid_slug}/_concat.wav"]
+        else:
+            row["audio_relpaths"] = [f"stimuli/streameval_human55/{cid_slug}/_concat.wav"]
+    return row
+
+
+def load_streameval_cases(kit_dir: Path, tier: str = "full") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     p = kit_dir / "manifests/streameval_human_aligned_manifest.jsonl"
     speaking, listening = [], []
+    cm = load_compact_manifest(kit_dir) if tier == "compact" else None
+    spk_allow = set(cm["streameval_speaking_base_ids"]) if cm else None
+    lst_allow = set(cm["streameval_listening_base_ids"]) if cm else None
     for ln in p.read_text(encoding="utf-8").splitlines():
         if not ln.strip():
             continue
         row = json.loads(ln)
+        base_id = str(row.get("base_id") or "")
         if row.get("scenario") == "avatar_performance":
-            speaking.append(row)
+            if spk_allow is None or base_id in spk_allow:
+                speaking.append(_resolve_streameval_row_assets(kit_dir, row))
         else:
-            listening.append(row)
+            if lst_allow is None or base_id in lst_allow:
+                listening.append(_resolve_streameval_row_assets(kit_dir, row))
     return speaking, listening
 
 
-def load_e2e_prompts(kit_dir: Path, language: str = "zh") -> list[dict[str, Any]]:
+def load_e2e_prompts(kit_dir: Path, language: str = "zh", tier: str = "full") -> list[dict[str, Any]]:
     fname = "zh_e2e_10_prompts.json" if language == "zh" else "en_e2e_10_prompts.json"
     p = kit_dir / "manifests" / fname
     d = json.loads(p.read_text(encoding="utf-8"))
-    return list(d["prompts"])
+    prompts = list(d["prompts"])
+    if tier == "compact":
+        n = int(load_compact_manifest(kit_dir).get("e2e_turn_count", 6))
+        return prompts[:n]
+    return prompts
 
 
 def measure_bargein_from_rx(

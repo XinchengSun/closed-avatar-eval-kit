@@ -1,0 +1,18 @@
+{
+  "schema_version": "tpami.compact_closed_manifest/1.0",
+  "description": "Stratified low-cost compact benchmark for commercial closed-source digital human APIs (~18.2-20.3 min net stimuli, ~70% duration reduction vs 64 min full suite while keeping 100% parity on Blind-3 speaking, Barge-In-3, and Long-180s).",
+  "f2f_core15_ids": [
+    "F2F001", "F2F004", "F2F007", "F2F011", "F2F014",
+    "F2F017", "F2F021", "F2F024", "F2F027", "F2F030",
+    "F2F033", "F2F036", "F2F039", "F2F043", "F2F047"
+  ],
+  "f2f_blind_mandatory_ids": ["F2F001", "F2F004", "F2F007"],
+  "e2e_turn_count": 6,
+  "streameval_speaking_base_ids": ["061", "076", "141", "143", "146", "152"],
+  "streameval_listening_base_ids": ["021", "036", "103", "024", "106", "112"],
+  "listening_faces_fixed": ["p1"],
+  "listening_faces_custom": ["p1", "p2"],
+  "barge_in_delays_s": [1.0, 2.0, 5.0],
+  "long_horizon_duration_s": 180.0,
+  "heygen_free_window_duration_s": 115.0
+}

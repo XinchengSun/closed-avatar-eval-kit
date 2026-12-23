@@ -336,22 +336,34 @@ def run_echo_batch(
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001", "F2F002"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
     f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)
+    se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "tavus",
         "mode": args.mode,
         "tier": args.tier,
+        "tasks": args.tasks,
         "sdk": "daily-python==0.40.0 (native Echo 16kHz 70ms <4096B + native PAL VirtualMicrophoneDevice)",
         "f2f_cases": len(f2f_ids),
         "f2f_sessions_under_15m_cap": len(f2f_sessions),
-        "streameval_2session_batching": "1 Echo speaking (~3m, 24kHz->16kHz) + 1 PAL silent listening (~9m)" if args.tier == "full" else "skipped in core",
-        "est_minutes": "3 min (Free $0)" if args.mode == "smoke" else ("52–58 min (Starter $22)" if args.tier == "core" else "82–98 min (Builder $59 / 175m)"),
+        "e2e_turns": 1 if args.mode == "smoke" else len(load_e2e_prompts(args.kit_dir, "zh", args.tier)),
+        "listening_cases": 0 if args.mode == "smoke" else (1 if args.tier == "compact" else 5),
+        "streameval_cases": f"{len(se_spk)} speaking + {len(se_lst)} listening" if se_spk else "skipped in core",
+        "est_minutes": (
+            "3 min (Free $0)"
+            if args.mode == "smoke"
+            else (
+                "21–24 min (1–2 Free accounts, $0!)"
+                if args.tier == "compact"
+                else ("52–58 min (3 Free accounts, $0)" if args.tier == "core" else "75–90 min (4 Free accounts, $0)")
+            )
+        ),
     }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Tavus CVI Phoenix/PAL Headless Zero-Waste Runner")
     ap.add_argument("--mode", choices=["smoke", "prod"], default="smoke")
-    ap.add_argument("--tier", choices=["core", "full"], default="full")
+    ap.add_argument("--tier", choices=["compact", "core", "full"], default="full")
     ap.add_argument("--tasks", default="all", help="Comma-separated subset: t1,t2,t3,t4,t5,t6 or all (great for sharding across free accounts!)")
     ap.add_argument("--f2f-range", default="", help="Optional 1-indexed inclusive slice of F2F cases, e.g. 1-25")
     ap.add_argument("--kit-dir", type=Path, required=True)
@@ -405,7 +417,7 @@ def main() -> None:
             run_echo_batch(api_key, replica_id, echo_pid, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
 
     # T2: E2E PAL conversation
-    prompts = load_e2e_prompts(args.kit_dir, "zh")
+    prompts = load_e2e_prompts(args.kit_dir, "zh", args.tier)
     run_prompts = prompts[:1] if args.mode == "smoke" else prompts
     if "t2" in sel_tasks:
         conv = create_tavus_conversation(api_key, replica_id, pal_pid, max_call_duration=540, custom_greeting="")
@@ -453,9 +465,10 @@ def main() -> None:
         print(f"[SMOKE PASS] Tavus Phase 0 completed! Total est billed: {ledger.total_billed_min()} min.")
         return
 
-    # T4: Listening 5x126s (Full-Stack PAL silent listener, custom_greeting="", dual-track muxed)
+    # T4: Listening (compact: p1 1x126s; core/full: p1..p5 5x126s)
     if "t4" in sel_tasks:
-      for i in range(1, 6):
+      listen_n = 1 if args.tier == "compact" else 5
+      for i in range(1, listen_n + 1):
         cid = f"p{i}"
         out_mp4 = args.out_dir / f"listening_5x126s/{cid}.mp4"
         out_tel = args.out_dir / f"listening_5x126s/telemetry/{cid}.json"
@@ -551,9 +564,9 @@ def main() -> None:
         "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
       )
 
-    # T3: StreamEval-55 in 2 batched sessions (1 Echo speaking + 1 PAL silent listening) -> defeats 30s floor!
-    if args.tier == "full" and "t3" in sel_tasks:
-        speaking, listening = load_streameval_cases(args.kit_dir)
+    # T3: StreamEval (compact: 6 speaking + 6 listening; full: 25 speaking + 30 listening)
+    if args.tier in ("compact", "full") and "t3" in sel_tasks:
+        speaking, listening = load_streameval_cases(args.kit_dir, args.tier)
         spk_batch = [
             (r["case_id"].replace(".", "_"), args.kit_dir / r["audio_relpaths"][0], args.out_dir / f"streameval_human55/{r['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{r['case_id'].replace('.', '_')}.json")
             for r in speaking

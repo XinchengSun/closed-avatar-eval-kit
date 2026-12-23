@@ -333,7 +333,7 @@ def main() -> None:
         choices=["auto", "closed_full", "closed_modular", "closed_e2e_only", "open_heavy_lossless"],
         default="auto",
     )
-    ap.add_argument("--tier", choices=["core", "full"], default="core", help="core=Core-30+5x126s+180s(+BargeIn); full=adds F2F-100+StreamEval-55")
+    ap.add_argument("--tier", choices=["compact", "core", "full"], default="core", help="compact=Core-15+SE-12+1-2x126s+180s; core=Core-30+5x126s+180s; full=F2F-100+SE-55+5x126s+180s")
     ap.add_argument("--allow-partial", action="store_true", help="Report missing files without failing exit code (for mid-run QC only; NEVER use for final pack)")
     ap.add_argument("--skip-visual-check", action="store_true", help="Skip ffmpeg signalstats black/frozen check")
     args = ap.parse_args()
@@ -397,21 +397,34 @@ def main() -> None:
         if not ref_ok:
             structural_errors.append("missing_ref_persona_png_for_fixed_avatar")
 
-    # 1. F2F (no double-counting: check Core-30 in core tier, Full-100 in full tier; N/A for closed_e2e_only)
+    # 1. F2F (compact: 15 clips; core: 30 clips; full: 100 clips; N/A for closed_e2e_only)
+    cm_p = kit / "manifests/compact_closed_manifest.json"
+    cm = json.loads(cm_p.read_text(encoding="utf-8")) if cm_p.is_file() else {}
     if is_closed_e2e_only:
         report["checks"]["f2f_passthrough"] = {"status": "N/A (closed_e2e_only platform; Sync-C/D & Face ID scored on e2e_conv)"}
     else:
-        f2f_ids = all100 if args.tier == "full" else c30
-        f2f_key = "f2f_full100" if args.tier == "full" else "f2f_core30"
+        if args.tier == "compact":
+            f2f_ids = list(cm.get("f2f_core15_ids") or c30[:15])
+            f2f_key = "f2f_compact15"
+        elif args.tier == "full":
+            f2f_ids = all100
+            f2f_key = "f2f_full100"
+        else:
+            f2f_ids = c30
+            f2f_key = "f2f_core30"
         f2f_specs = [{"id": cid, "require_audio": True, "min_dur_s": 3.0, "allow_idle_frozen": False} for cid in f2f_ids]
         report["checks"][f2f_key] = check_cases(sub / "f2f_100", f2f_specs, declared_failed, check_visual=check_vis)
 
-    # 2. Listening 5x126s (min_dur_s = 120.0 protects [102-116s] VLM & [104-110s] Blind windows!)
-    #    Note: require_audio=True (>= -55 dB) is satisfied by muxing t=0-aligned driving user speech WAV
-    #    into p1..p5.mp4 while saving raw avatar RX separately to telemetry/p{i}_avatar_rx.wav.
+    # 2. Listening (compact: p1 for fixed / p1..p2 for custom; core/full: p1..p5; HeyGen compact allows >=110s free-115s window!)
+    if args.tier == "compact":
+        lst_faces = list(cm.get("listening_faces_custom") or ["p1", "p2"]) if (m.get("avatar_mode") == "custom" and m.get("system_id") == "anam") else list(cm.get("listening_faces_fixed") or ["p1"])
+        lst_min_dur = 110.0 if m.get("system_id") == "heygen" else 120.0
+    else:
+        lst_faces = [f"p{i}" for i in range(1, 6)]
+        lst_min_dur = 120.0
     lst_specs = [
-        {"id": f"p{i}", "require_audio": True, "min_dur_s": 120.0, "allow_idle_frozen": (is_open_heavy or is_s2v_only_modular)}
-        for i in range(1, 6)
+        {"id": fid, "require_audio": True, "min_dur_s": lst_min_dur, "allow_idle_frozen": (is_open_heavy or is_s2v_only_modular)}
+        for fid in lst_faces
     ]
     report["checks"]["listening_5x126s"] = check_cases(sub / "listening_5x126s", lst_specs, declared_failed, check_visual=check_vis)
 
@@ -436,11 +449,12 @@ def main() -> None:
         report["checks"]["barge_in"] = {"status": na_reason}
         report["checks"]["e2e_conv"] = {"status": na_reason}
 
-    # 4. Long-180s (accept long_180s_en.mp4 when language_mode == "en_only_platform")
+    # 4. Long-180s (accept long_180s_en.mp4 when language_mode == "en_only_platform"; HeyGen compact allows >=110s free-115s!)
     l180_id = "long_180s_en" if (m.get("language_mode") == "en_only_platform" and (sub / "long_180s/long_180s_en.mp4").is_file()) else (
         "long_180s_en" if m.get("language_mode") == "en_only_platform" else "long_180s_zh"
     )
-    l180_specs = [{"id": l180_id, "require_audio": True, "min_dur_s": 170.0, "allow_idle_frozen": False}]
+    l180_min_dur = 110.0 if (args.tier == "compact" and m.get("system_id") == "heygen") else 170.0
+    l180_specs = [{"id": l180_id, "require_audio": True, "min_dur_s": l180_min_dur, "allow_idle_frozen": False}]
     report["checks"]["long_180s"] = check_cases(sub / "long_180s", l180_specs, declared_failed, check_visual=check_vis)
     l180_ok, l180_issues = validate_long180_telemetry(sub / "long_180s/telemetry_180s.json")
     report["long_180s_telemetry_ok"] = l180_ok
@@ -448,16 +462,19 @@ def main() -> None:
     if not l180_ok and not is_open_heavy:
         structural_errors.extend(l180_issues)
 
-    # 5. StreamEval Human-55 (per-case audio_total_s duration & speaking require_audio=True; N/A for closed_e2e_only)
+    # 5. StreamEval (compact: 12 cases [6 spk + 6 lst]; full: 55 cases; N/A for closed_e2e_only)
     se_m = kit / "manifests/streameval_human_aligned_manifest.jsonl"
     if is_closed_e2e_only:
         report["checks"]["streameval_human55"] = {"status": "N/A (closed_e2e_only platform without audio passthrough)"}
-    elif se_m.is_file() and (args.tier == "full" or (sub / "streameval_human55").is_dir() and any((sub / "streameval_human55").glob("*.mp4"))):
+    elif se_m.is_file() and (args.tier in ("compact", "full") or ((sub / "streameval_human55").is_dir() and any((sub / "streameval_human55").glob("*.mp4")))):
+        se_allow = set(cm.get("streameval_speaking_base_ids") or []) | set(cm.get("streameval_listening_base_ids") or []) if args.tier == "compact" else None
         se_specs = []
         for l in se_m.read_text(encoding="utf-8").splitlines():
             if not l.strip():
                 continue
             row = json.loads(l)
+            if se_allow is not None and str(row.get("base_id") or "") not in se_allow:
+                continue
             cid = row["case_id"].replace(".", "_")
             is_speak = row.get("scenario") == "avatar_performance"
             aud_s = float(row.get("audio_total_s") or 1.0)
@@ -467,7 +484,8 @@ def main() -> None:
                 "min_dur_s": max(0.8, round(0.85 * aud_s, 2)),
                 "allow_idle_frozen": (not is_speak and (is_open_heavy or is_s2v_only_modular)),
             })
-        report["checks"]["streameval_human55"] = check_cases(sub / "streameval_human55", se_specs, declared_failed, check_visual=check_vis)
+        se_key = "streameval_compact12" if args.tier == "compact" else "streameval_human55"
+        report["checks"][se_key] = check_cases(sub / "streameval_human55", se_specs, declared_failed, check_visual=check_vis)
 
     # 6. Optional AMC-452 raw_audio_only audit
     amc_check = validate_amc_predictions(sub / "amc_452/predictions.jsonl")

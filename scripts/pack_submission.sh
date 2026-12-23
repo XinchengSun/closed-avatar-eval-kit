@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 一键质检 + 防密钥泄露扫描 + 打包回传 (pack_submission.sh v1.1)
+# 一键质检 + 防密钥泄露扫描 + 无压缩高速归档与 SHA-256 校验 (pack_submission.sh v1.2)
 # 用法：
-#   bash scripts/pack_submission.sh ./submissions/anam ./eval_ws [closed_full|closed_modular|open_heavy_lossless|auto] [core|full]
+#   bash scripts/pack_submission.sh ./submissions/tavus ./eval_ws [closed_full|closed_modular|closed_e2e_only|open_heavy_lossless|auto] [compact|core|full]
 set -euo pipefail
 SUB_DIR="${1:?Usage: bash scripts/pack_submission.sh <submission_dir> [kit_dir] [eval_scope] [tier]}"
 KIT_DIR="${2:-./eval_ws}"
 EVAL_SCOPE="${3:-auto}"
-TIER="${4:-core}"
+TIER="${4:-compact}"
 
 SUB_ABS="$(cd "$SUB_DIR" && pwd -P)"
 SYS_NAME="$(basename "$SUB_ABS")"
@@ -28,7 +28,13 @@ if grep -rnE \
   exit 1
 fi
 
-OUT_TAR="${SYS_NAME}_submission_$(date +%Y%m%d_%H%M).tar.gz"
-echo "[3/3] Packing -> $OUT_TAR ..."
-tar -czf "$OUT_TAR" -C "$(dirname "$SUB_ABS")" "$SYS_NAME"
+OUT_TAR="${SYS_NAME}_${TIER}_submission_$(date +%Y%m%d_%H%M).tar"
+echo "[3/3] Packing uncompressed archive (MP4 already H.264-encoded) -> $OUT_TAR ..."
+tar -cf "$OUT_TAR" -C "$(dirname "$SUB_ABS")" "$SYS_NAME"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$OUT_TAR" > "${OUT_TAR}.sha256"
+elif command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 "$OUT_TAR" > "${OUT_TAR}.sha256"
+fi
 echo "[DONE] Ready to hand back: $OUT_TAR ($(du -h "$OUT_TAR" | awk '{print $1}'))"
+[[ -f "${OUT_TAR}.sha256" ]] && echo "[SHA256] $(cat "${OUT_TAR}.sha256")"

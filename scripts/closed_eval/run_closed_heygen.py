@@ -453,20 +453,30 @@ async def run_keepalive_130s_gate(api_key: str, avatar_id: str, out_dir: Path) -
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001"] if args.mode in ("sandbox", "smoke") else load_f2f_ids(args.kit_dir, args.tier)
-    f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=1110.0)
+    f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=48.0 if args.mode == "sandbox-free-all" else 1110.0)
+    se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "heygen",
         "mode": args.mode,
         "tier": args.tier,
+        "tasks": args.tasks,
+        "free_115s": bool(getattr(args, "free_115s", False)),
         "avatar_mode_locked": args.avatar_mode,
-        "resolution_locked": "720p (Custom Photo Avatar on Essential)" if args.avatar_mode == "custom" else "1080p (Fixed Stock Avatar)",
+        "resolution_locked": "720p (Custom Photo Avatar / Free Fixed 720p)" if args.avatar_mode == "custom" else "720p/1080p (Fixed Stock Avatar)",
         "f2f_cases": len(f2f_ids),
-        "f2f_sessions_under_20m_cap": len(f2f_sessions),
+        "f2f_sessions": len(f2f_sessions),
+        "e2e_turns": 1 if args.mode in ("sandbox", "smoke") else len(load_e2e_prompts(args.kit_dir, "zh", args.tier)),
+        "listening_cases": 0 if args.mode in ("sandbox", "smoke", "sandbox-free-all") else (1 if args.tier == "compact" else 5),
+        "streameval_cases": f"{len(se_spk)} speaking + {len(se_lst)} listening" if se_spk else "skipped in core",
         "keepalive_interval_s": KEEPALIVE_INTERVAL_S,
         "est_credits": (
             "0 credits (is_sandbox=true)"
-            if args.mode == "sandbox"
-            else ("2 credits (Free)" if args.mode in ("smoke", "keepalive-gate") else "109–145 credits (Essential 1,100 cr)")
+            if args.mode in ("sandbox", "sandbox-free-all")
+            else (
+                "2 credits (Free)"
+                if args.mode in ("smoke", "keepalive-gate")
+                else ("~12-18 credits (1-2 Free accounts w/ --free-115s, or Essential $99 for 180s)" if args.tier == "compact" else "109–145 credits (Essential 1,100 cr)")
+            )
         ),
     }
 
@@ -512,7 +522,7 @@ async def async_main(args: argparse.Namespace) -> None:
         if is_sb and args.mode == "sandbox-free-all":
             mf = json.loads((args.kit_dir / "manifests/f2f_100_case_manifest.json").read_text(encoding="utf-8"))
             dur_map = {c["case_id"]: float(c.get("duration_s", 22.0)) for c in (mf.get("cases") or mf) if isinstance(c, dict) and "case_id" in c}
-            f2f_batches = chunk_cases_by_duration([(c, dur_map.get(c, 22.0)) for c in f2f_ids], max_session_s=48.0, pad_per_case_s=1.5)
+            f2f_batches = chunk_cases_by_duration([(c, dur_map.get(c, 22.0)) for c in f2f_ids], max_session_s=48.0, gap_s=1.5)
         else:
             f2f_batches = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=1110.0)
         for s_idx, batch_ids in enumerate(f2f_batches):
@@ -533,7 +543,7 @@ async def async_main(args: argparse.Namespace) -> None:
     ctx_e2e = os.environ.get("LIVEAVATAR_CONTEXT_ID")
     ctx_listen = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_ID", ctx_e2e)
     voice_id = os.environ.get("LIVEAVATAR_VOICE_ID")
-    prompts = load_e2e_prompts(args.kit_dir, "zh")
+    prompts = load_e2e_prompts(args.kit_dir, "zh", args.tier)
     log_path = args.out_dir / "e2e_conv/e2e_conv_log.jsonl"
 
     if "t2" in sel_tasks and args.mode == "sandbox-free-all":
@@ -619,11 +629,11 @@ async def async_main(args: argparse.Namespace) -> None:
       budget.charge(el_e2e * 2.0)
 
     if args.mode == "sandbox-free-all":
-        if "t3" in sel_tasks and args.tier == "full":
-            speaking, _ = load_streameval_cases(args.kit_dir)
+        if "t3" in sel_tasks and args.tier in ("compact", "full"):
+            speaking, _ = load_streameval_cases(args.kit_dir, args.tier)
             spk_ids = [r["case_id"] for r in speaking]
             spk_map = {r["case_id"]: r for r in speaking}
-            for s_idx, b_ids in enumerate(chunk_cases_by_duration([(c, 10.0) for c in spk_ids], max_session_s=45.0, pad_per_case_s=1.0)):
+            for s_idx, b_ids in enumerate(chunk_cases_by_duration([(c, 10.0) for c in spk_ids], max_session_s=45.0, gap_s=1.0)):
                 print(f"[T3-SPK] Sandbox LITE Session {s_idx + 1}: {len(b_ids)} clips", flush=True)
                 spk_batch = [
                     (spk_map[c]["case_id"].replace(".", "_"), args.kit_dir / spk_map[c]["audio_relpaths"][0], args.out_dir / f"streameval_human55/{spk_map[c]['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{spk_map[c]['case_id'].replace('.', '_')}.json")
@@ -634,10 +644,13 @@ async def async_main(args: argparse.Namespace) -> None:
         print(f"[DONE] HeyGen sandbox-free-all finished ($0 / 0.0 credits!).")
         return
 
-    # T4: Listening 5x126s (FULL mode + 45s keep_alive + dual-track muxing)
+    # T4: Listening (compact: p1; full/core: p1..p5; --free-115s slices to 115s inside Free 120s cap covering [10-30s] & [104-110s]!)
     listen_wav = args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav"
+    if args.free_115s:
+        listen_wav = slice_first_n_seconds_wav(listen_wav, args.out_dir / "listening_5x126s/_listen_115s_16k.wav", 115.0)
     if "t4" in sel_tasks:
-     for i in range(1, 6):
+     listen_n = 1 if args.tier == "compact" else 5
+     for i in range(1, listen_n + 1):
         cid = f"p{i}"
         out_mp4 = args.out_dir / f"listening_5x126s/{cid}.mp4"
         out_tel = args.out_dir / f"listening_5x126s/telemetry/{cid}.json"
@@ -714,17 +727,20 @@ async def async_main(args: argparse.Namespace) -> None:
              ledger.mark_done(f"barge_in:{cid}", out_mp4, billed_est_s=el_bi * 2.0)
      write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
 
-    # T6: Long-180s (LITE WS + 45s keep_alive)
+    # T6: Long-180s (LITE WS + 45s keep_alive; --free-115s slices to 115s inside Free 120s cap!)
     if "t6" in sel_tasks:
+     long_wav = args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav"
+     if args.free_115s:
+         long_wav = slice_first_n_seconds_wav(long_wav, args.out_dir / "long_180s/_long_115s_zh_16k.wav", 115.0)
      await run_lite_ws_batch(
          api_key, avatar_id, False,
-         [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json")],
+         [("long_180s_zh", long_wav, args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json")],
          "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
      )
 
-    # T3: StreamEval-55 in 2 batched sessions (1 LITE 24kHz speaking ~3 cr + 1 FULL silent listening ~18 cr = 21 cr!)
-    if args.tier == "full" and "t3" in sel_tasks:
-        speaking, listening = load_streameval_cases(args.kit_dir)
+    # T3: StreamEval (compact: 6 speaking + 6 listening; full: 25 speaking + 30 listening)
+    if args.tier in ("compact", "full") and "t3" in sel_tasks:
+        speaking, listening = load_streameval_cases(args.kit_dir, args.tier)
         spk_batch = [
             (r["case_id"].replace(".", "_"), args.kit_dir / r["audio_relpaths"][0], args.out_dir / f"streameval_human55/{r['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{r['case_id'].replace('.', '_')}.json")
             for r in speaking
@@ -765,9 +781,10 @@ async def async_main(args: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="HeyGen LiveAvatar Headless Zero-Waste Runner")
     ap.add_argument("--mode", choices=["sandbox", "smoke", "keepalive-gate", "prod", "sandbox-free-all"], default="sandbox")
-    ap.add_argument("--tier", choices=["core", "full"], default="full")
+    ap.add_argument("--tier", choices=["compact", "core", "full"], default="full")
     ap.add_argument("--tasks", default="all", help="Comma-separated subset: t1,t2,t3,t4,t5,t6 or all")
     ap.add_argument("--f2f-range", default="", help="Optional 1-indexed inclusive slice of F2F cases, e.g. 1-50")
+    ap.add_argument("--free-115s", action="store_true", help="Slice T4 listening & T6 long to 115s to fit inside HeyGen Free 120s session cap ($0)")
     ap.add_argument("--avatar-mode", choices=["custom", "fixed"], default="custom")
     ap.add_argument("--kit-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)

@@ -386,18 +386,29 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(kit, args.tier)
     f2f_items = [(cid, 20.1) for cid in f2f_ids]
     f2f_sessions = chunk_cases_by_duration(f2f_items, max_session_s=510.0, gap_s=2.0, warmup_overhead_s=20.0)
+    se_spk, se_lst = load_streameval_cases(kit, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "anam",
         "mode": args.mode,
         "tier": args.tier,
+        "tasks": args.tasks,
         "sdk": "anam==0.17.0 (native Passthrough 24kHz + native Full-Stack send_user_audio 16kHz)",
         "f2f_cases": len(f2f_ids),
         "f2f_sessions_under_10m_cap": len(f2f_sessions),
-        "e2e_prompts": 1 if args.mode == "smoke" else 10,
-        "listening_cases": 1 if args.mode == "smoke" else 5,
+        "e2e_prompts": 1 if args.mode == "smoke" else len(load_e2e_prompts(kit, "zh", args.tier)),
+        "listening_cases": 1 if args.mode == "smoke" else (2 if args.tier == "compact" else 5),
+        "streameval_cases": f"{len(se_spk)} speaking + {len(se_lst)} listening" if se_spk else "skipped in core",
         "barge_in_trials": 0 if args.mode == "smoke" else 3,
         "long_180s": args.mode == "prod",
-        "est_minutes": "2 min (Free $0)" if args.mode == "smoke" else ("45–55 min" if args.tier == "core" else "86–105 min (Explorer 250m)"),
+        "est_minutes": (
+            "2 min (Free $0)"
+            if args.mode == "smoke"
+            else (
+                "22–25 min (1–2 Free accounts $0; or Starter $12 if 180s capped)"
+                if args.tier == "compact"
+                else ("45–55 min (2–3 Free accounts)" if args.tier == "core" else "75–95 min (4 Free accounts)")
+            )
+        ),
     }
 
 
@@ -428,28 +439,35 @@ async def async_main(args: argparse.Namespace) -> None:
     main_avatar_id = args.avatar_id or await upload_anam_avatar(api_key, portrait_main, "eval_portrait_main")
     print(f"[ANAM] main_avatar_id={main_avatar_id}")
 
+    sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
+
     # T1: F2F Passthrough (chunked strictly < 510s per session!)
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
-    f2f_items = [(cid, 20.1) for cid in f2f_ids]
-    for s_idx, batch_ids in enumerate(chunk_cases_by_duration(f2f_items, max_session_s=510.0)):
-        print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips ({batch_ids[0]}..{batch_ids[-1]})")
-        batch = [
-            (
-                cid,
-                args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav",
-                args.out_dir / f"f2f_100/{cid}.mp4",
-                args.out_dir / f"f2f_100/telemetry/{cid}.json",
-            )
-            for cid in batch_ids
-        ]
-        await run_passthrough_batch(api_key, main_avatar_id, batch, "f2f_passthrough", net["wan_rtt_ms"], budget, ledger)
+    if args.f2f_range and "-" in args.f2f_range:
+        lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
+        f2f_ids = f2f_ids[max(0, lo - 1):hi]
+    if "t1" in sel_tasks:
+        f2f_items = [(cid, 20.1) for cid in f2f_ids]
+        for s_idx, batch_ids in enumerate(chunk_cases_by_duration(f2f_items, max_session_s=510.0)):
+            print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips ({batch_ids[0]}..{batch_ids[-1]})")
+            batch = [
+                (
+                    cid,
+                    args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav",
+                    args.out_dir / f"f2f_100/{cid}.mp4",
+                    args.out_dir / f"f2f_100/telemetry/{cid}.json",
+                )
+                for cid in batch_ids
+            ]
+            await run_passthrough_batch(api_key, main_avatar_id, batch, "f2f_passthrough", net["wan_rtt_ms"], budget, ledger)
 
     # T2: E2E Conversation (Full-Stack native send_user_audio)
-    prompts = load_e2e_prompts(args.kit_dir, "zh")
-    await run_e2e_conv_turns(
-        api_key, main_avatar_id, prompts[:1] if args.mode == "smoke" else prompts,
-        args.kit_dir, args.out_dir, net["wan_rtt_ms"], budget, ledger,
-    )
+    prompts = load_e2e_prompts(args.kit_dir, "zh", args.tier)
+    if "t2" in sel_tasks:
+        await run_e2e_conv_turns(
+            api_key, main_avatar_id, prompts[:1] if args.mode == "smoke" else prompts,
+            args.kit_dir, args.out_dir, net["wan_rtt_ms"], budget, ledger,
+        )
 
     if args.mode == "smoke":
         # 1 short 30s listening smoke test
@@ -463,102 +481,105 @@ async def async_main(args: argparse.Namespace) -> None:
         print(f"[SMOKE PASS] Anam Phase 0 completed! Total est billed: {ledger.total_billed_min()} min.")
         return
 
-    # T4: Listening 5x126s (upload all 5 custom faces!)
-    for i in range(1, 6):
-        face_png = args.kit_dir / f"stimuli/portraits/five_faces/p{i}.png"
-        av_id = await upload_anam_avatar(api_key, face_png, f"eval_listen_p{i}")
-        await run_fullstack_listening_case(
-            api_key, av_id, f"p{i}",
-            args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav",
-            args.out_dir / f"listening_5x126s/p{i}.mp4",
-            args.out_dir / f"listening_5x126s/telemetry/p{i}.json",
-            net["wan_rtt_ms"], budget, ledger,
-        )
+    # T4: Listening (compact: p1..p2 custom faces; full/core: p1..p5 custom faces)
+    if "t4" in sel_tasks:
+        listen_n = 2 if args.tier == "compact" else 5
+        for i in range(1, listen_n + 1):
+            face_png = args.kit_dir / f"stimuli/portraits/five_faces/p{i}.png"
+            av_id = await upload_anam_avatar(api_key, face_png, f"eval_listen_p{i}")
+            await run_fullstack_listening_case(
+                api_key, av_id, f"p{i}",
+                args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav",
+                args.out_dir / f"listening_5x126s/p{i}.mp4",
+                args.out_dir / f"listening_5x126s/telemetry/p{i}.json",
+                net["wan_rtt_ms"], budget, ledger,
+            )
 
     # T5: Barge-In (1s / 2s / 5s) via native session.send_user_audio
-    import anam
+    if "t5" in sel_tasks:
+        import anam
 
-    bi_trials: list[TurnTelemetry] = []
-    trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
-    src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
-    if not src_int.is_file():
-        src_int = args.kit_dir / "stimuli/audio/e2e_zh_01.wav"
-    int_3s = slice_first_n_seconds_wav(src_int, args.out_dir / "barge_in/_interrupt_3s_zh.wav", 3.0)
-    pcm_trig, _ = resample_wav_to_pcm16(trig_wav, 16000)
-    pcm_int, _ = resample_wav_to_pcm16(int_3s, 16000)
+        bi_trials: list[TurnTelemetry] = []
+        trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
+        src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
+        if not src_int.is_file():
+            src_int = args.kit_dir / "stimuli/audio/e2e_zh_01.wav"
+        int_3s = slice_first_n_seconds_wav(src_int, args.out_dir / "barge_in/_interrupt_3s_zh.wav", 3.0)
+        pcm_trig, _ = resample_wav_to_pcm16(trig_wav, 16000)
+        pcm_int, _ = resample_wav_to_pcm16(int_3s, 16000)
 
-    for delay_s in (1.0, 2.0, 5.0):
-        cid = f"bargein_{int(delay_s)}s"
-        out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
-        cfg_bi = anam.PersonaConfig(
-            name=f"eval_{cid}", avatar_id=main_avatar_id, avatar_model="cara-4.1",
-            system_prompt=E2E_SYSTEM_PROMPT_ZH, language_code="zh", enable_audio_passthrough=False,
-            max_session_length_seconds=180,
-        )
-        cli_bi = anam.AnamClient(api_key=api_key, persona_config=cfg_bi)
-        t_bi0 = time.monotonic()
-        async with cli_bi.connect(anam.SessionOptions(video_quality="high", enable_session_replay=False)) as sess_bi:
-            rec_bi = MediaStreamRecorder(target_fps=25.0, rx_audio_sr=24000)
-            stop_bi = asyncio.Event()
-            p_bi = asyncio.create_task(pump_anam_frames(sess_bi, rec_bi, stop_bi))
-            await asyncio.sleep(1.5)
-            t_req = now_ms()
-            for ch in slice_pcm_chunks(pcm_trig, 16000, 40):
-                sess_bi.send_user_audio(ch, sample_rate=16000, num_channels=1)
-                await asyncio.sleep(0.038)
-            t_trig_end = now_ms()
-            # Wait for assistant monologue onset (up to 8s)
-            t_asst_onset = None
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline:
-                o = detect_warm_onset(rec_bi.video_frames, rec_bi.audio_chunks, t_trig_end)
-                if o["t_rx_audio_onset_ms"] is not None:
-                    t_asst_onset = o["t_rx_audio_onset_ms"]
-                    break
-                await asyncio.sleep(0.1)
-            await asyncio.sleep(delay_s)
-            t_int_start = now_ms()
-            for ch in slice_pcm_chunks(pcm_int, 16000, 40):
-                sess_bi.send_user_audio(ch, sample_rate=16000, num_channels=1)
-                await asyncio.sleep(0.038)
-            t_int_end = now_ms()
-            await asyncio.sleep(6.0)
-            t_clip_end = now_ms()
-            stop_bi.set()
-            await p_bi
-        budget.charge(time.monotonic() - t_bi0)
-        enc_bi = rec_bi.finalize_mp4(out_mp4, trim_start_ms=t_trig_end, trim_end_ms=t_clip_end)
-        m_bi = measure_bargein_from_rx(rec_bi.audio_chunks, t_int_start, t_int_end)
-        bi_trials.append(TurnTelemetry(
-            case_id=cid, task="barge_in", system_id="anam",
-            t_request_sent_ms=t_req, t_utterance_end_ms=t_trig_end,
-            t_first_audio_ms=t_asst_onset, chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"],
-            frame_pts_ms=enc_bi["unique_pts_ms"], av_drift_ms=enc_bi["av_drift_ms"],
-            bargein_delay_s=delay_s, t_interrupt_sent_ms=t_int_start,
-            t_interrupt_utterance_end_ms=t_int_end,
-            t_assistant_stop_ms=m_bi["t_assistant_stop_ms"],
-            t_next_reply_first_audio_ms=m_bi["t_next_reply_first_audio_ms"],
-            graceful=m_bi["graceful"], echo_self_trigger_count=m_bi["echo_self_trigger_count"],
-            notes="client_perceived_webrtc_stop",
-        ))
-        ledger.mark_done(f"barge_in:{cid}", out_mp4, billed_est_s=time.monotonic() - t_bi0)
-    write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
+        for delay_s in (1.0, 2.0, 5.0):
+            cid = f"bargein_{int(delay_s)}s"
+            out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
+            cfg_bi = anam.PersonaConfig(
+                name=f"eval_{cid}", avatar_id=main_avatar_id, avatar_model="cara-4.1",
+                system_prompt=E2E_SYSTEM_PROMPT_ZH, language_code="zh", enable_audio_passthrough=False,
+                max_session_length_seconds=180,
+            )
+            cli_bi = anam.AnamClient(api_key=api_key, persona_config=cfg_bi)
+            t_bi0 = time.monotonic()
+            async with cli_bi.connect(anam.SessionOptions(video_quality="high", enable_session_replay=False)) as sess_bi:
+                rec_bi = MediaStreamRecorder(target_fps=25.0, rx_audio_sr=24000)
+                stop_bi = asyncio.Event()
+                p_bi = asyncio.create_task(pump_anam_frames(sess_bi, rec_bi, stop_bi))
+                await asyncio.sleep(1.5)
+                t_req = now_ms()
+                for ch in slice_pcm_chunks(pcm_trig, 16000, 40):
+                    sess_bi.send_user_audio(ch, sample_rate=16000, num_channels=1)
+                    await asyncio.sleep(0.038)
+                t_trig_end = now_ms()
+                t_asst_onset = None
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    o = detect_warm_onset(rec_bi.video_frames, rec_bi.audio_chunks, t_trig_end)
+                    if o["t_rx_audio_onset_ms"] is not None:
+                        t_asst_onset = o["t_rx_audio_onset_ms"]
+                        break
+                    await asyncio.sleep(0.1)
+                await asyncio.sleep(delay_s)
+                t_int_start = now_ms()
+                for ch in slice_pcm_chunks(pcm_int, 16000, 40):
+                    sess_bi.send_user_audio(ch, sample_rate=16000, num_channels=1)
+                    await asyncio.sleep(0.038)
+                t_int_end = now_ms()
+                await asyncio.sleep(6.0)
+                t_clip_end = now_ms()
+                stop_bi.set()
+                await p_bi
+            budget.charge(time.monotonic() - t_bi0)
+            enc_bi = rec_bi.finalize_mp4(out_mp4, trim_start_ms=t_trig_end, trim_end_ms=t_clip_end)
+            m_bi = measure_bargein_from_rx(rec_bi.audio_chunks, t_int_start, t_int_end)
+            bi_trials.append(TurnTelemetry(
+                case_id=cid, task="barge_in", system_id="anam",
+                t_request_sent_ms=t_req, t_utterance_end_ms=t_trig_end,
+                t_first_audio_ms=t_asst_onset, chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"],
+                frame_pts_ms=enc_bi["unique_pts_ms"], av_drift_ms=enc_bi["av_drift_ms"],
+                bargein_delay_s=delay_s, t_interrupt_sent_ms=t_int_start,
+                t_interrupt_utterance_end_ms=t_int_end,
+                t_assistant_stop_ms=m_bi["t_assistant_stop_ms"],
+                t_next_reply_first_audio_ms=m_bi["t_next_reply_first_audio_ms"],
+                graceful=m_bi["graceful"], echo_self_trigger_count=m_bi["echo_self_trigger_count"],
+                notes="client_perceived_webrtc_stop",
+            ))
+            ledger.mark_done(f"barge_in:{cid}", out_mp4, billed_est_s=time.monotonic() - t_bi0)
+        write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
 
     # T6: Long-180s
-    await run_passthrough_batch(
-        api_key, main_avatar_id,
-        [(
-            "long_180s_zh",
-            args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav",
-            args.out_dir / "long_180s/long_180s_zh.mp4",
-            args.out_dir / "long_180s/telemetry_180s.json",
-        )],
-        "long_180s", net["wan_rtt_ms"], budget, ledger,
-    )
+    if "t6" in sel_tasks:
+        await run_passthrough_batch(
+            api_key, main_avatar_id,
+            [(
+                "long_180s_zh",
+                args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav",
+                args.out_dir / "long_180s/long_180s_zh.mp4",
+                args.out_dir / "long_180s/telemetry_180s.json",
+            )],
+            "long_180s", net["wan_rtt_ms"], budget, ledger,
+        )
 
-    # T3: StreamEval Human-55 (full tier only; uploads all 55 custom portraits with 429 pacing!)
-    if args.tier == "full":
-        speaking, listening = load_streameval_cases(args.kit_dir)
+    # T3: StreamEval (compact: 6 speaking + 6 listening custom portraits; full: 55 custom portraits)
+    if args.tier in ("compact", "full") and "t3" in sel_tasks:
+        speaking, listening = load_streameval_cases(args.kit_dir, args.tier)
         for row in speaking:
             cid = row["case_id"].replace(".", "_")
             av_id = await upload_anam_avatar(api_key, args.kit_dir / row["portrait_relpath"], f"se_{cid}")
@@ -585,7 +606,9 @@ async def async_main(args: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Anam Cara-4.1 Headless Zero-Waste Runner")
     ap.add_argument("--mode", choices=["smoke", "prod"], default="smoke")
-    ap.add_argument("--tier", choices=["core", "full"], default="full")
+    ap.add_argument("--tier", choices=["compact", "core", "full"], default="full")
+    ap.add_argument("--tasks", default="all", help="Comma-separated subset: t1,t2,t3,t4,t5,t6 or all")
+    ap.add_argument("--f2f-range", default="", help="Optional 1-indexed inclusive slice of F2F cases, e.g. 1-15")
     ap.add_argument("--kit-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--avatar-id", default=None, help="Optional pre-uploaded Anam avatarId")
