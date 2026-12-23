@@ -71,6 +71,64 @@ ECHO_SR = 16000
 ECHO_CHUNK_MS = 70  # 16000 * 0.070 * 2 = 2,240 B raw -> ~3,200 B JSON (< 4,096 B hard cap!)
 
 
+def ensure_tavus_ids(
+    api_key: str,
+    replica_id: str | None,
+    echo_pid: str | None,
+    pal_pid: str | None,
+) -> tuple[str, str, str]:
+    """Auto-discover stock replica and reuse/create Echo & multilingual PAL personas using ONLY TAVUS_API_KEY."""
+    hdr = {"x-api-key": api_key, "Content-Type": "application/json"}
+    if not replica_id:
+        r_rep = requests.get(f"{TAVUS_API_BASE}/replicas", headers=hdr, timeout=20)
+        if not r_rep.ok:
+            raise RuntimeError(f"Tavus GET /v2/replicas failed ({r_rep.status_code}): {r_rep.text[:250]}")
+        reps = r_rep.json().get("data") or []
+        if not reps:
+            raise RuntimeError("No replicas returned by Tavus /v2/replicas.")
+        rep = next((x for x in reps if "system" in str(x.get("replica_type", "")).lower()), reps[0])
+        replica_id = str(rep["replica_id"])
+        print(f"[TAVUS] Auto-selected stock replica: {rep.get('replica_name')} ({replica_id})", flush=True)
+
+    if not echo_pid or not pal_pid:
+        r_p = requests.get(f"{TAVUS_API_BASE}/personas", headers=hdr, timeout=20)
+        pers = (r_p.json().get("data") or []) if r_p.ok else []
+        if not echo_pid:
+            echo_p = next((x for x in pers if x.get("persona_name") in ("eval_echo_auto", "eval_echo_smoke") and x.get("persona_id")), None)
+            if not echo_p:
+                rr = requests.post(
+                    f"{TAVUS_API_BASE}/personas",
+                    headers=hdr,
+                    json={"persona_name": "eval_echo_auto", "pipeline_mode": "echo"},
+                    timeout=20,
+                )
+                if not rr.ok:
+                    raise RuntimeError(f"Tavus auto-create Echo persona failed ({rr.status_code}): {rr.text[:250]}")
+                echo_p = rr.json()
+            echo_pid = str(echo_p["persona_id"])
+            print(f"[TAVUS] Auto-ready Echo persona: {echo_pid}", flush=True)
+        if not pal_pid:
+            pal_p = next((x for x in pers if x.get("persona_name") in ("eval_pal_auto", "eval_pal_smoke") and x.get("persona_id")), None)
+            if not pal_p:
+                rr2 = requests.post(
+                    f"{TAVUS_API_BASE}/personas",
+                    headers=hdr,
+                    json={
+                        "persona_name": "eval_pal_auto",
+                        "system_prompt": "你是一个自然友好的中文语音助手，请用2到3句简洁中文回答用户问题。",
+                        "default_replica_id": replica_id,
+                    },
+                    timeout=20,
+                )
+                if not rr2.ok:
+                    raise RuntimeError(f"Tavus auto-create PAL persona failed ({rr2.status_code}): {rr2.text[:250]}")
+                pal_p = rr2.json()
+            pal_pid = str(pal_p["persona_id"])
+            print(f"[TAVUS] Auto-ready PAL persona: {pal_pid}", flush=True)
+
+    return replica_id, echo_pid, pal_pid
+
+
 def create_tavus_conversation(
     api_key: str,
     replica_id: str,
@@ -385,11 +443,14 @@ def main() -> None:
         raise RuntimeError(f"Cannot reach {TAVUS_API_HOST} directly!")
 
     api_key = os.environ.get("TAVUS_API_KEY")
-    replica_id = os.environ.get("TAVUS_REPLICA_ID")
-    echo_pid = os.environ.get("TAVUS_ECHO_PERSONA_ID")
-    pal_pid = os.environ.get("TAVUS_PAL_PERSONA_ID")
-    if not all([api_key, replica_id, echo_pid, pal_pid]):
-        raise RuntimeError("Missing env vars: TAVUS_API_KEY, TAVUS_REPLICA_ID, TAVUS_ECHO_PERSONA_ID, TAVUS_PAL_PERSONA_ID.")
+    if not api_key:
+        raise RuntimeError("Missing required env var: TAVUS_API_KEY (replica/persona IDs are auto-created if unset!).")
+    replica_id, echo_pid, pal_pid = ensure_tavus_ids(
+        api_key,
+        os.environ.get("TAVUS_REPLICA_ID"),
+        os.environ.get("TAVUS_ECHO_PERSONA_ID"),
+        os.environ.get("TAVUS_PAL_PERSONA_ID"),
+    )
 
     daily.Daily.init()
     init_submission_skeleton(

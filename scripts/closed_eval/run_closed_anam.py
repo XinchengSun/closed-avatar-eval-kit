@@ -73,7 +73,8 @@ async def upload_anam_avatar(api_key: str, image_path: Path, display_name: str) 
     headers = {"Authorization": f"Bearer {api_key}"}
     data = aiohttp.FormData()
     data.add_field("displayName", display_name)
-    data.add_field("imageFile", image_path.read_bytes(), filename=image_path.name, content_type="image/png")
+    ctype = "image/jpeg" if image_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    data.add_field("imageFile", image_path.read_bytes(), filename=image_path.name, content_type=ctype)
     async with aiohttp.ClientSession() as http:
         for attempt in range(4):
             async with http.post(f"{ANAM_API_BASE}/avatars", headers=headers, data=data) as resp:

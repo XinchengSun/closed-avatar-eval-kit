@@ -555,7 +555,18 @@ def _resolve_streameval_row_assets(kit_dir: Path, row: dict[str, Any]) -> dict[s
     case_dir = kit_dir / "stimuli/streameval_human55" / cid_slug
     row = dict(row)
     if not row.get("portrait_relpath"):
-        row["portrait_relpath"] = f"stimuli/streameval_human55/{cid_slug}/portrait.jpg"
+        found_p = None
+        if case_dir.is_dir():
+            for ext in ("portrait.jpg", "portrait.png", "portrait.jpeg", "portrait.webp"):
+                cand = case_dir / ext
+                if cand.is_file():
+                    found_p = str(cand.relative_to(kit_dir))
+                    break
+            if not found_p:
+                imgs = sorted(case_dir.glob("portrait.*"))
+                if imgs:
+                    found_p = str(imgs[0].relative_to(kit_dir))
+        row["portrait_relpath"] = found_p or f"stimuli/streameval_human55/{cid_slug}/portrait.jpg"
     if not row.get("audio_relpaths"):
         if case_dir.is_dir():
             wavs = sorted(w for w in case_dir.glob("audio_*.wav") if not w.name.startswith("_"))

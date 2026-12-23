@@ -243,6 +243,21 @@ def init_submission_skeleton(
         else ("per_case_55_portraits" if system_id == "anam" else "single_avatar_quota_fallback")
     )
 
+    default_sdk_map = {
+        "tavus": "tavusapi v2 + daily-python>=0.40.0",
+        "heygen": "liveavatar v1 + livekit",
+        "anam": "anam-sdk>=0.17.0 (cara-4.1)",
+        "nuance": "nuance v1 + livekit (nuplex 1.0)",
+        "beyond": "bey v1 + livekit-plugins-bey",
+    }
+    default_reso_map = {
+        "tavus": "720p/1080p (recorded native)",
+        "heygen": "720p (recorded native)",
+        "anam": "768p (recorded native)",
+        "nuance": "720p (recorded native)",
+        "beyond": "1080p (recorded native)",
+    }
+
     manifest = {
         "schema_version": "avatar_fair_submission/1.2",
         "system_id": system_id,
@@ -253,7 +268,7 @@ def init_submission_skeleton(
         "language_mode": default_lang,
         "execution_mode": execution_mode,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "sdk_or_api_version": "FILL_ME",
+        "sdk_or_api_version": default_sdk_map.get(system_id, "FILL_ME"),
         "pricing_usd_per_min": "0 (self-hosted GPU)" if is_open_heavy else plan_cost,
         "frontend_profile": default_frontend_profile,
         "frontend_components": default_frontend_components,
@@ -261,7 +276,7 @@ def init_submission_skeleton(
         "lossless_reproduction_attestation": {
             "repo_url_and_commit_sha": "N/A (closed API)" if not is_open_heavy else "FILL_ME",
             "checkpoint_variant": "cloud_api" if not is_open_heavy else "official_bf16 | official_w4a8 | official_fp8",
-            "resolution_native": "FILL_ME (e.g. 720p / 768p / 1080p)",
+            "resolution_native": default_reso_map.get(system_id, "FILL_ME (e.g. 720p / 768p / 1080p)"),
             "denoising_steps_official": "cloud_api" if not is_open_heavy else "FILL_ME",
             "cfg_scale_official": "official_default",
             "non_official_degradation": False,

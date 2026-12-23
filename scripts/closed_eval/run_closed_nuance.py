@@ -176,7 +176,9 @@ async def run_nuance_room(
     await room.connect(lk_url, lk_tok)
     mic_source = rtc.AudioSource(MIC_SR, 1)
     mic_track = rtc.LocalAudioTrack.create_audio_track("user_mic", mic_source)
-    await room.local_participant.publish_track(mic_track)
+    await room.local_participant.publish_track(
+        mic_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+    )
 
     try:
         await asyncio.wait_for(video_ready.wait(), timeout=25.0)

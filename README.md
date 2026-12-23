@@ -22,10 +22,13 @@
 git clone https://github.com/XinchengSun/closed-avatar-eval-kit.git
 cd closed-avatar-eval-kit
 
+# 0) 闭源商业平台高精简代表档（~102 MB，推荐！18–20 分钟/平台，含 F2F Core-15 + E2E-6 + StreamEval-12 + 126s/180s/Barge-In）
+bash scripts/pull_eval_kit.sh --tier compact --dest ./eval_ws
+
 # 1) 快速试跑包（~19 MB: 含 F2F Core-30 + 5x126s + 180s + 全部脚本与清单，不含 StreamEval Human-55）
 bash scripts/pull_eval_kit.sh --tier core --dest ./eval_ws
 
-# 2) 完整视觉包（~151 MB，推荐直接拉此档！包含完整 F2F-100 + StreamEval Human-55 全部 239 素材）
+# 2) 完整视觉包（~151 MB，重型开源复现用此档！包含完整 F2F-100 + StreamEval Human-55 全部 239 素材）
 bash scripts/pull_eval_kit.sh --tier full --dest ./eval_ws
 ```
 

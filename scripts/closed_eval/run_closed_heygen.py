@@ -281,31 +281,65 @@ async def run_lite_ws_batch(
             budget.charge(time.monotonic() - t_sess_start)
 
 
-async def ensure_default_zh_context(api_key: str) -> str | None:
-    """Create or reuse a concise Chinese context on Free/Paid plans (verified 200 OK on Free!)."""
+async def ensure_default_public_avatar(api_key: str) -> str:
+    """Auto-select a clean zero-watermark public avatar (prefers Ann Therapist) using ONLY LIVEAVATAR_API_KEY."""
+    headers = {"X-API-KEY": api_key, "Accept": "application/json"}
+    async with aiohttp.ClientSession() as http:
+        async with http.get(f"{LIVEAVATAR_BASE}/avatars/public?page_size=50", headers=headers) as r:
+            txt = await r.text()
+            if not r.ok:
+                raise RuntimeError(f"LiveAvatar GET /avatars/public failed ({r.status}): {txt[:250]}")
+            d = json.loads(txt)
+            items = d.get("data", d)
+            if isinstance(items, dict):
+                items = items.get("results") or items.get("avatars") or []
+            if not items:
+                raise RuntimeError("No public avatars returned by LiveAvatar /avatars/public.")
+            pick = next((x for x in items if "ann therapist" in str(x.get("name", "")).lower() and str(x.get("status", "")).upper() == "ACTIVE"), None)
+            if not pick:
+                pick = next((x for x in items if str(x.get("status", "")).upper() == "ACTIVE"), items[0])
+            av_id = str(pick.get("id") or pick.get("avatar_id"))
+            print(f"[HEYGEN] Auto-selected public avatar: {pick.get('name')} ({av_id})", flush=True)
+            return av_id
+
+
+async def ensure_named_context(api_key: str, name: str, prompt: str) -> str | None:
+    """Create or reuse a named LiveAvatar context on Free/Paid plans (verified 200 OK on Free!)."""
     headers = {"X-API-KEY": api_key, "Content-Type": "application/json", "Accept": "application/json"}
     try:
         async with aiohttp.ClientSession() as http:
-            async with http.get(f"{LIVEAVATAR_BASE}/contexts?page_size=20", headers=headers) as r0:
+            async with http.get(f"{LIVEAVATAR_BASE}/contexts?page_size=50", headers=headers) as r0:
                 if r0.ok:
                     rows = ((await r0.json()).get("data") or {}).get("results") or []
                     for row in rows:
-                        if row.get("name") == "eval_zh_probe_ctx" and row.get("id"):
+                        if row.get("name") == name and row.get("id"):
                             return str(row["id"])
             async with http.post(
                 f"{LIVEAVATAR_BASE}/contexts",
                 headers=headers,
-                json={
-                    "name": "eval_zh_probe_ctx",
-                    "prompt": "你是一位友好简洁的中文对话助手。请用自然简洁的中文直接回答用户问题，每次回复1到2句话。",
-                    "opening_text": "",
-                },
+                json={"name": name, "prompt": prompt, "opening_text": ""},
             ) as r1:
                 if r1.ok:
                     return str(((await r1.json()).get("data") or {}).get("id") or "") or None
     except Exception:
         return None
     return None
+
+
+async def ensure_default_zh_context(api_key: str) -> str | None:
+    return await ensure_named_context(
+        api_key,
+        "eval_zh_probe_ctx",
+        "你是一位友好简洁的中文对话助手。请用自然简洁的中文直接回答用户问题，每次回复1到2句话。",
+    )
+
+
+async def ensure_default_listen_context(api_key: str) -> str | None:
+    return await ensure_named_context(
+        api_key,
+        "eval_zh_listen_ctx",
+        "你现在是一个安静、专注的倾听者。用户正在连续讲话，请保持自然注视、轻微点头和眨眼，绝对不要出声或打断用户说话。",
+    )
 
 
 async def run_full_mode_session(
@@ -492,19 +526,20 @@ async def async_main(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Cannot reach {LIVEAVATAR_HOST} directly!")
 
     api_key = os.environ.get("LIVEAVATAR_API_KEY")
-    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID") or (
-        SANDBOX_WAYNE_AVATAR_ID if args.mode in ("sandbox", "sandbox-free-all") else None
-    )
-    if not api_key or not avatar_id:
-        raise RuntimeError("Missing env vars: LIVEAVATAR_API_KEY, LIVEAVATAR_AVATAR_ID.")
+    if not api_key:
+        raise RuntimeError("Missing required env var: LIVEAVATAR_API_KEY (public avatar & contexts are auto-configured if unset!).")
+    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID")
+    if not avatar_id:
+        avatar_id = SANDBOX_WAYNE_AVATAR_ID if args.mode in ("sandbox", "sandbox-free-all") else await ensure_default_public_avatar(api_key)
 
     if args.mode == "keepalive-gate":
         await run_keepalive_130s_gate(api_key, avatar_id, args.out_dir)
         return
 
+    eff_avatar_mode = "fixed" if (args.mode in ("sandbox", "sandbox-free-all") or args.free_115s) else args.avatar_mode
     init_submission_skeleton(
-        args.out_dir, "heygen", "fixed" if args.mode == "sandbox-free-all" else args.avatar_mode,
-        "$99/mo Essential (1,100 cr)" if args.mode == "prod" else "$0 Sandbox/Smoke",
+        args.out_dir, "heygen", eff_avatar_mode,
+        "$0 Free (--free-115s)" if args.free_115s else ("$99/mo Essential (1,100 cr)" if args.mode == "prod" else "$0 Sandbox/Smoke"),
         "cloud_api", args.tier,
     )
     ledger = CheckpointLedger(args.out_dir)
@@ -540,8 +575,8 @@ async def async_main(args: argparse.Namespace) -> None:
         return
 
     # T2: E2E Conversation (FULL mode — 0 cr in sandbox-free-all [1 prompt/session < 60s], 2 cr/m in prod)
-    ctx_e2e = os.environ.get("LIVEAVATAR_CONTEXT_ID")
-    ctx_listen = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_ID", ctx_e2e)
+    ctx_e2e = os.environ.get("LIVEAVATAR_CONTEXT_ID") or await ensure_default_zh_context(api_key)
+    ctx_listen = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_ID") or await ensure_default_listen_context(api_key) or ctx_e2e
     voice_id = os.environ.get("LIVEAVATAR_VOICE_ID")
     prompts = load_e2e_prompts(args.kit_dir, "zh", args.tier)
     log_path = args.out_dir / "e2e_conv/e2e_conv_log.jsonl"
@@ -645,10 +680,10 @@ async def async_main(args: argparse.Namespace) -> None:
         return
 
     # T4: Listening (compact: p1; full/core: p1..p5; --free-115s slices to 115s inside Free 120s cap covering [10-30s] & [104-110s]!)
-    listen_wav = args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav"
-    if args.free_115s:
-        listen_wav = slice_first_n_seconds_wav(listen_wav, args.out_dir / "listening_5x126s/_listen_115s_16k.wav", 115.0)
     if "t4" in sel_tasks:
+     listen_wav = args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav"
+     if args.free_115s:
+         listen_wav = slice_first_n_seconds_wav(listen_wav, args.out_dir / "listening_5x126s/_listen_115s_16k.wav", 115.0)
      listen_n = 1 if args.tier == "compact" else 5
      for i in range(1, listen_n + 1):
         cid = f"p{i}"

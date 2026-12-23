@@ -13,5 +13,6 @@ livekit>=1.0.0
 livekit-api>=1.0.0
 # Anam Cara-4.1:
 anam>=0.17.0
-# Beyond Presence optional helper:
+# Beyond Presence (LiveKit DataStreamAudioOutput):
+livekit-agents>=1.0.0
 livekit-plugins-bey>=0.1.0
