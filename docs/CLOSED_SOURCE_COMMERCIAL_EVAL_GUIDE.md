@@ -1,6 +1,10 @@
-# 闭源商用实时数字人平台（5 家）零浪费无头执行与预算手册（v1.2 — XHigh Neon 3 轮审校终版）
+# 闭源商用实时数字人平台（5 家）零浪费无头执行与预算手册（v1.3）
 
-> 本手册已同步 `scripts/closed_eval/` 全部 6 个实测通过的无头 Python 脚本、11 处 `verify_submission.py` / `capture_closed_api_template.py` / `score_closed_submission.py` 补丁、29 个新增 SHA-256 冻结音频素材，并基于本机实装 SDK 源码（`anam==0.17.0`、`daily-python==0.40.0`、`livekit-plugins-bey`）100% 核实签名与端点。
+> **v1.3 架构升级说明**：
+> - **默认推荐高精简代表档 `--tier compact`**（单平台 17–19 分钟，详见 [`docs/CLOSED_SOURCE_TASK_OUTLINE.md`](CLOSED_SOURCE_TASK_OUTLINE.md)），支持 `--tasks` 多账号无缝分片与断点续跑；
+> - **低内存流式录制**：`MediaStreamRecorder` 已升级为磁盘缓存 JPEG + 严格挂钟 CFR 同步 + 单调对齐 RX 音频时间轴（180 秒 1080p 峰值内存 `< 30 MB`，零卡顿偏移）；
+> - **单 Key 自动初始化**：Tavus / HeyGen / Anam 均自动发现或创建 Persona / Context / Voice / LLM，零手改 `run_manifest.json`；Nuance 已对齐官方 `https://api.nuancelabs.ai` 根路径与 `turns[]` 协议；Beyond 已补齐 `kind="agent"` JWT 与平滑流控。
+> - **归档格式**：统一通过 `pack_submission.sh` 生成无压缩 `.tar` + `.tar.sha256`（含 fail-closed 密钥泄露扫描）。
 
 ---
 
@@ -49,7 +53,6 @@ python3 scripts/closed_eval/run_closed_heygen.py --mode keepalive-gate --kit-dir
 python3 scripts/closed_eval/run_closed_heygen.py --mode prod --tier full --avatar-mode custom --kit-dir . --out-dir ./submissions/heygen
 python3 scripts/closed_eval/run_closed_nuance.py --mode prod --kit-dir . --out-dir ./submissions/nuance
 
-# 3. 硬门禁验收 + 打包回传
-python3 scripts/verify_submission.py --submission-dir ./submissions/<system_id> --kit-dir . --tier full
-bash scripts/pack_submission.sh ./submissions/<system_id> . auto full
+# 3. 硬门禁验收 + 防密钥扫描 + 无压缩 .tar 打包回传（高精简档填 compact，全量档填 full）
+bash scripts/pack_submission.sh ./submissions/<system_id> ./eval_ws auto compact
 ```

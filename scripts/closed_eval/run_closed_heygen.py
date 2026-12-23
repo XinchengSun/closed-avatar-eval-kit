@@ -49,6 +49,7 @@ from common_recorder import (  # noqa: E402
     CheckpointLedger,
     MediaStreamRecorder,
     TurnTelemetry,
+    append_e2e_log_dedup,
     check_clean_network,
     chunk_cases_by_duration,
     detect_warm_onset,
@@ -57,11 +58,11 @@ from common_recorder import (  # noqa: E402
     load_f2f_ids,
     load_streameval_cases,
     measure_bargein_from_rx,
+    merge_bargein_report,
     now_ms,
     resample_wav_to_pcm16,
     slice_first_n_seconds_wav,
     slice_pcm_chunks,
-    write_bargein_report,
 )
 
 LIVEAVATAR_HOST = "api.liveavatar.com"
@@ -148,10 +149,12 @@ async def run_lite_ws_batch(
     wan_rtt_ms: float | None,
     budget: BudgetGuard,
     ledger: CheckpointLedger,
+    ledger_suffix: str = "",
+    fast_warmup: bool = False,
 ) -> None:
     from livekit import rtc
 
-    pending = [c for c in cases if not ledger.is_done(f"{task_name}:{c[0]}", c[2])]
+    pending = [c for c in cases if not ledger.is_done(f"{task_name}:{c[0]}{ledger_suffix}", c[2])]
     if not pending:
         return
 
@@ -210,7 +213,7 @@ async def run_lite_ws_batch(
             ka_task = asyncio.create_task(_keepalive_loop(ws, stop_evt))
 
             await asyncio.wait_for(video_ready.wait(), timeout=25.0)
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.4 if fast_warmup else 1.2)
             if not ref_png.is_file():
                 recorder.save_ref_persona_png(ref_png)
 
@@ -220,19 +223,20 @@ async def run_lite_ws_batch(
                 recorder.reset()
                 speak_started_ms.clear()
                 speak_ended_evt.clear()
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.25 if fast_warmup else 0.4)
 
                 # Chunk 24 kHz PCM into 500 ms Base64 slices (~32 KB << 1 MB WS limit)
                 chunks = slice_pcm_chunks(pcm24, sr=LITE_SR, chunk_ms=500, max_b64_json_bytes=LITE_MAX_B64_BYTES)
                 ev_id = uuid.uuid4().hex
                 t_tx_first = now_ms()
+                ws_pace = 0.025 if fast_warmup else 0.05
                 for ch in chunks:
                     await ws.send(json.dumps({
                         "type": "agent.speak",
                         "event_id": ev_id,
                         "audio": base64.b64encode(ch).decode("ascii"),
                     }))
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(ws_pace)
                 await ws.send(json.dumps({"type": "agent.speak_end", "event_id": ev_id}))
                 t_utter_end = now_ms()
 
@@ -240,7 +244,7 @@ async def run_lite_ws_batch(
                     await asyncio.wait_for(speak_ended_evt.wait(), timeout=dur_s + 15.0)
                 except asyncio.TimeoutError:
                     await asyncio.sleep(1.5)
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(0.4 if fast_warmup else 0.6)
                 t_end = now_ms()
 
                 onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_tx_first)
@@ -264,7 +268,7 @@ async def run_lite_ws_batch(
                 )
                 out_tel.parent.mkdir(parents=True, exist_ok=True)
                 out_tel.write_text(json.dumps(tel.summarize(include_pts=(task_name == "long_180s")), indent=2), encoding="utf-8")
-                ledger.mark_done(f"{task_name}:{cid}", out_mp4, billed_est_s=0.0 if is_sandbox else dur_s + 2.0)
+                ledger.mark_done(f"{task_name}:{cid}{ledger_suffix}", out_mp4, billed_est_s=0.0 if is_sandbox else dur_s + 2.0)
 
             stop_evt.set()
             reader_task.cancel()
@@ -277,12 +281,13 @@ async def run_lite_ws_batch(
         await asyncio.gather(*track_tasks, return_exceptions=True)
         await room.disconnect()
         await stop_session(session_token, session_id)
+        recorder.close()
         if not is_sandbox:
             budget.charge(time.monotonic() - t_sess_start)
 
 
-async def ensure_default_public_avatar(api_key: str) -> str:
-    """Auto-select a clean zero-watermark public avatar (prefers Ann Therapist) using ONLY LIVEAVATAR_API_KEY."""
+async def ensure_default_public_avatar(api_key: str, prefer_wayne: bool = True) -> str:
+    """Auto-select a consistent public avatar (prefers Wayne so Sandbox & LIVE share 100% identical identity!)."""
     headers = {"X-API-KEY": api_key, "Accept": "application/json"}
     async with aiohttp.ClientSession() as http:
         async with http.get(f"{LIVEAVATAR_BASE}/avatars/public?page_size=50", headers=headers) as r:
@@ -295,7 +300,11 @@ async def ensure_default_public_avatar(api_key: str) -> str:
                 items = items.get("results") or items.get("avatars") or []
             if not items:
                 raise RuntimeError("No public avatars returned by LiveAvatar /avatars/public.")
-            pick = next((x for x in items if "ann therapist" in str(x.get("name", "")).lower() and str(x.get("status", "")).upper() == "ACTIVE"), None)
+            pick = None
+            if prefer_wayne:
+                pick = next((x for x in items if str(x.get("id") or x.get("avatar_id")) == SANDBOX_WAYNE_AVATAR_ID), None)
+            if not pick:
+                pick = next((x for x in items if "ann therapist" in str(x.get("name", "")).lower() and str(x.get("status", "")).upper() == "ACTIVE"), None)
             if not pick:
                 pick = next((x for x in items if str(x.get("status", "")).upper() == "ACTIVE"), items[0])
             av_id = str(pick.get("id") or pick.get("avatar_id"))
@@ -342,6 +351,14 @@ async def ensure_default_listen_context(api_key: str) -> str | None:
     )
 
 
+async def ensure_default_listen_context_en(api_key: str) -> str | None:
+    return await ensure_named_context(
+        api_key,
+        "eval_en_listen_ctx",
+        "You are a silent, attentive English listener. Keep natural eye contact, subtle nods, and blinks; NEVER speak or interrupt the user.",
+    )
+
+
 async def run_full_mode_session(
     api_key: str,
     avatar_id: str,
@@ -351,6 +368,7 @@ async def run_full_mode_session(
     ref_png: Path,
     body_coro: Any,
     is_sandbox: bool = False,
+    warmup_s: float = 1.2,
 ) -> float:
     """Connect HeyGen LiveAvatar FULL mode over LiveKit RTC with SOURCE_MICROPHONE + 45s keep_alive + transcript capture."""
     from livekit import rtc
@@ -442,7 +460,7 @@ async def run_full_mode_session(
 
     try:
         await asyncio.wait_for(video_ready.wait(), timeout=25.0)
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(warmup_s)
         if not ref_png.is_file():
             recorder.save_ref_persona_png(ref_png)
         await body_coro(recorder, _stream_mic, transcripts, transcript_evt, speak_done_evt)
@@ -454,6 +472,7 @@ async def run_full_mode_session(
         await asyncio.gather(ka_task, *track_tasks, return_exceptions=True)
         await room.disconnect()
         await stop_session(session_token, session_id)
+        recorder.close()
     return time.monotonic() - t0
 
 
@@ -489,14 +508,15 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001"] if args.mode in ("sandbox", "smoke") else load_f2f_ids(args.kit_dir, args.tier)
     f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=48.0 if args.mode == "sandbox-free-all" else 1110.0)
     se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
+    eff_avatar_mode = "fixed" if (args.mode in ("sandbox", "sandbox-free-all") or args.free_115s or not os.environ.get("LIVEAVATAR_AVATAR_ID")) else args.avatar_mode
     return {
         "platform": "heygen",
         "mode": args.mode,
         "tier": args.tier,
         "tasks": args.tasks,
         "free_115s": bool(getattr(args, "free_115s", False)),
-        "avatar_mode_locked": args.avatar_mode,
-        "resolution_locked": "720p (Custom Photo Avatar / Free Fixed 720p)" if args.avatar_mode == "custom" else "720p/1080p (Fixed Stock Avatar)",
+        "avatar_mode_locked": eff_avatar_mode,
+        "resolution_locked": "720p (Custom Photo Avatar / Free Fixed 720p)" if eff_avatar_mode == "custom" else "720p/1080p (Fixed Stock Avatar — Wayne locked across Sandbox & LIVE)",
         "f2f_cases": len(f2f_ids),
         "f2f_sessions": len(f2f_sessions),
         "e2e_turns": 1 if args.mode in ("sandbox", "smoke") else len(load_e2e_prompts(args.kit_dir, "zh", args.tier)),
@@ -509,7 +529,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             else (
                 "2 credits (Free)"
                 if args.mode in ("smoke", "keepalive-gate")
-                else ("~12-18 credits (1-2 Free accounts w/ --free-115s, or Essential $99 for 180s)" if args.tier == "compact" else "109–145 credits (Essential 1,100 cr)")
+                else ("~10.5 credits (2 Free accounts w/ --free-115s, or Essential $99 for full 126s/180s)" if args.tier == "compact" else "109–145 credits (Essential 1,100 cr)")
             )
         ),
     }
@@ -528,25 +548,60 @@ async def async_main(args: argparse.Namespace) -> None:
     api_key = os.environ.get("LIVEAVATAR_API_KEY")
     if not api_key:
         raise RuntimeError("Missing required env var: LIVEAVATAR_API_KEY (public avatar & contexts are auto-configured if unset!).")
-    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID")
-    if not avatar_id:
-        avatar_id = SANDBOX_WAYNE_AVATAR_ID if args.mode in ("sandbox", "sandbox-free-all") else await ensure_default_public_avatar(api_key)
+
+    # Enforce consistent avatar identity across Step 1 (Sandbox) & Step 2 (LIVE)!
+    rm_path = args.out_dir / "run_manifest.json"
+    existing_rm = json.loads(rm_path.read_text(encoding="utf-8")) if rm_path.is_file() else {}
+    env_avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID")
+    if args.avatar_mode == "custom" and args.mode == "prod" and not args.free_115s and not env_avatar_id:
+        raise RuntimeError(
+            "Requested --avatar-mode custom in prod mode without LIVEAVATAR_AVATAR_ID! "
+            "Upload portrait_main.png in LiveAvatar Studio and export LIVEAVATAR_AVATAR_ID, or pass --avatar-mode fixed."
+        )
+    if env_avatar_id:
+        avatar_id = env_avatar_id
+    elif existing_rm.get("avatar_id_locked"):
+        avatar_id = str(existing_rm["avatar_id_locked"])
+    elif args.mode in ("sandbox", "sandbox-free-all"):
+        avatar_id = SANDBOX_WAYNE_AVATAR_ID
+    else:
+        avatar_id = await ensure_default_public_avatar(api_key, prefer_wayne=True)
+
+    if existing_rm.get("avatar_id_locked") and str(existing_rm["avatar_id_locked"]) != avatar_id:
+        raise RuntimeError(
+            f"[IDENTITY GUARD] {rm_path} already locked avatar_id={existing_rm['avatar_id_locked']}, "
+            f"refusing to mix different avatar_id={avatar_id} in the same submission directory! "
+            "Use the same LIVEAVATAR_AVATAR_ID or output to a fresh --out-dir."
+        )
 
     if args.mode == "keepalive-gate":
         await run_keepalive_130s_gate(api_key, avatar_id, args.out_dir)
         return
 
-    eff_avatar_mode = "fixed" if (args.mode in ("sandbox", "sandbox-free-all") or args.free_115s) else args.avatar_mode
+    eff_avatar_mode = "fixed" if (args.mode in ("sandbox", "sandbox-free-all") or args.free_115s or not env_avatar_id) else args.avatar_mode
+    is_free_window = bool(args.free_115s)
+    plan_cost = (
+        "$0 Free (--free-115s)"
+        if is_free_window
+        else ("$99/mo Essential (1,100 cr)" if args.mode == "prod" else "$0 Sandbox/Smoke")
+    )
+    manifest_updates: dict[str, Any] = {"avatar_id_locked": avatar_id}
+    if args.mode == "prod":
+        manifest_updates["pricing_usd_per_min"] = plan_cost
+        manifest_updates["avatar_mode"] = eff_avatar_mode
+        manifest_updates["heygen_free_window"] = is_free_window
     init_submission_skeleton(
-        args.out_dir, "heygen", eff_avatar_mode,
-        "$0 Free (--free-115s)" if args.free_115s else ("$99/mo Essential (1,100 cr)" if args.mode == "prod" else "$0 Sandbox/Smoke"),
-        "cloud_api", args.tier,
+        args.out_dir, "heygen", eff_avatar_mode, plan_cost, "cloud_api", args.tier,
+        extra_fields={"avatar_id_locked": avatar_id, "heygen_free_window": is_free_window},
+        update_existing=manifest_updates,
     )
     ledger = CheckpointLedger(args.out_dir)
     budget = BudgetGuard(max_minutes=args.max_budget_min)
     ref_png = args.out_dir / "ref_persona.png"
     is_sb = args.mode in ("sandbox", "sandbox-free-all")
     sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
+    # Key T4/T6 ledger by window variant so upgrading from --free-115s to Essential (126s/180s) NEVER skips!
+    win_suffix = ":free115" if is_free_window else ":fullwin"
 
     f2f_ids = ["F2F001"] if args.mode in ("sandbox", "smoke") else load_f2f_ids(args.kit_dir, args.tier)
     if args.f2f_range and "-" in args.f2f_range:
@@ -576,7 +631,8 @@ async def async_main(args: argparse.Namespace) -> None:
 
     # T2: E2E Conversation (FULL mode — 0 cr in sandbox-free-all [1 prompt/session < 60s], 2 cr/m in prod)
     ctx_e2e = os.environ.get("LIVEAVATAR_CONTEXT_ID") or await ensure_default_zh_context(api_key)
-    ctx_listen = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_ID") or await ensure_default_listen_context(api_key) or ctx_e2e
+    ctx_listen_zh = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_ID") or await ensure_default_listen_context(api_key) or ctx_e2e
+    ctx_listen_en = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_EN_ID") or await ensure_default_listen_context_en(api_key) or ctx_listen_zh
     voice_id = os.environ.get("LIVEAVATAR_VOICE_ID")
     prompts = load_e2e_prompts(args.kit_dir, "zh", args.tier)
     log_path = args.out_dir / "e2e_conv/e2e_conv_log.jsonl"
@@ -595,7 +651,6 @@ async def async_main(args: argparse.Namespace) -> None:
                 sd_evt.clear()
                 prev_n = len(transcripts)
                 t_tx, t_utter_end, dur_s = await stream_mic(args.kit_dir / _p["audio_relpath"])
-                # Wait up to 24s for avatar.transcription (arrives right after avatar finishes speaking)
                 try:
                     await asyncio.wait_for(tr_evt.wait(), timeout=24.0)
                     await asyncio.sleep(0.8)
@@ -613,55 +668,55 @@ async def async_main(args: argparse.Namespace) -> None:
                 )
                 _tel.parent.mkdir(parents=True, exist_ok=True)
                 _tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
-                with open(log_path, "a", encoding="utf-8") as lf:
-                    lf.write(json.dumps({
-                        "case_id": _cid, "prompt_text": _p["text"], "assistant_text": reply_txt,
-                        "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
-                        "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
-                    }, ensure_ascii=False) + "\n")
+                append_e2e_log_dedup(log_path, {
+                    "case_id": _cid, "prompt_text": _p["text"], "assistant_text": reply_txt,
+                    "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
+                    "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
+                })
                 ledger.mark_done(f"e2e:{_cid}", _mp4, billed_est_s=0.0)
             await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _one_e2e, is_sandbox=True)
             await asyncio.sleep(1.5)
     elif "t2" in sel_tasks:
-      async def _e2e_body(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str], tr_evt: asyncio.Event, sd_evt: asyncio.Event) -> None:
-        for p in prompts:
-            cid = p["case_id"]
-            out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
-            out_tel = args.out_dir / f"e2e_conv/telemetry/{cid}.json"
-            if ledger.is_done(f"e2e:{cid}", out_mp4):
-                continue
-            recorder.reset()
-            tr_evt.clear()
-            sd_evt.clear()
-            prev_n = len(transcripts)
-            t_tx, t_utter_end, dur_s = await stream_mic(args.kit_dir / p["audio_relpath"])
-            try:
-                await asyncio.wait_for(tr_evt.wait(), timeout=24.0)
-                await asyncio.sleep(0.8)
-            except asyncio.TimeoutError:
-                pass
-            t_end = now_ms()
-            onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_utter_end)
-            enc = recorder.finalize_mp4(out_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
-            reply_txt = " ".join(transcripts[prev_n:]).strip()
-            tel = TurnTelemetry(
-                case_id=cid, task="e2e_conv", system_id="heygen",
-                t_request_sent_ms=t_tx, t_utterance_end_ms=t_utter_end,
-                t_first_audio_ms=onset["t_rx_audio_onset_ms"], t_first_video_ms=onset["t_lip_onset_ms"],
-                chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
-            )
-            out_tel.parent.mkdir(parents=True, exist_ok=True)
-            out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps({
-                    "case_id": cid, "prompt_text": p["text"], "assistant_text": reply_txt,
-                    "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
-                    "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
-                }, ensure_ascii=False) + "\n")
-            ledger.mark_done(f"e2e:{cid}", out_mp4, billed_est_s=(dur_s + 10.0) * 2.0)
+      pending_e2e = [p for p in prompts if not ledger.is_done(f"e2e:{p['case_id']}", args.out_dir / f"e2e_conv/{p['case_id']}.mp4")]
+      e2e_chunk_sz = 3 if args.free_115s else max(1, len(pending_e2e))
+      for b_idx in range(0, len(pending_e2e), e2e_chunk_sz):
+        batch_p = pending_e2e[b_idx : b_idx + e2e_chunk_sz]
+        async def _e2e_body(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str], tr_evt: asyncio.Event, sd_evt: asyncio.Event, _batch: list = batch_p) -> None:
+          for p in _batch:
+              cid = p["case_id"]
+              out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
+              out_tel = args.out_dir / f"e2e_conv/telemetry/{cid}.json"
+              recorder.reset()
+              tr_evt.clear()
+              sd_evt.clear()
+              prev_n = len(transcripts)
+              t_tx, t_utter_end, dur_s = await stream_mic(args.kit_dir / p["audio_relpath"])
+              try:
+                  await asyncio.wait_for(tr_evt.wait(), timeout=24.0)
+                  await asyncio.sleep(0.8)
+              except asyncio.TimeoutError:
+                  pass
+              t_end = now_ms()
+              onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_utter_end)
+              enc = recorder.finalize_mp4(out_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
+              reply_txt = " ".join(transcripts[prev_n:]).strip()
+              tel = TurnTelemetry(
+                  case_id=cid, task="e2e_conv", system_id="heygen",
+                  t_request_sent_ms=t_tx, t_utterance_end_ms=t_utter_end,
+                  t_first_audio_ms=onset["t_rx_audio_onset_ms"], t_first_video_ms=onset["t_lip_onset_ms"],
+                  chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
+              )
+              out_tel.parent.mkdir(parents=True, exist_ok=True)
+              out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
+              append_e2e_log_dedup(log_path, {
+                  "case_id": cid, "prompt_text": p["text"], "assistant_text": reply_txt,
+                  "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
+                  "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
+              })
+              ledger.mark_done(f"e2e:{cid}", out_mp4, billed_est_s=(dur_s + 10.0) * 2.0)
 
-      el_e2e = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _e2e_body)
-      budget.charge(el_e2e * 2.0)
+        el_e2e = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _e2e_body)
+        budget.charge(el_e2e * 2.0)
 
     if args.mode == "sandbox-free-all":
         if "t3" in sel_tasks and args.tier in ("compact", "full"):
@@ -679,22 +734,22 @@ async def async_main(args: argparse.Namespace) -> None:
         print(f"[DONE] HeyGen sandbox-free-all finished ($0 / 0.0 credits!).")
         return
 
-    # T4: Listening (compact: p1; full/core: p1..p5; --free-115s slices to 115s inside Free 120s cap covering [10-30s] & [104-110s]!)
+    # T4: Listening (compact: p1; full/core: p1..p5; --free-115s slices to 112.5s so connect+warmup+stream < 120s Free cap while covering [10-30s] & [104-110s]!)
     if "t4" in sel_tasks:
      listen_wav = args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav"
      if args.free_115s:
-         listen_wav = slice_first_n_seconds_wav(listen_wav, args.out_dir / "listening_5x126s/_listen_115s_16k.wav", 115.0)
+         listen_wav = slice_first_n_seconds_wav(listen_wav, args.out_dir / "listening_5x126s/_listen_112s_16k.wav", 112.5)
      listen_n = 1 if args.tier == "compact" else 5
      for i in range(1, listen_n + 1):
         cid = f"p{i}"
         out_mp4 = args.out_dir / f"listening_5x126s/{cid}.mp4"
         out_tel = args.out_dir / f"listening_5x126s/telemetry/{cid}.json"
-        if ledger.is_done(f"listening:{cid}", out_mp4):
+        if ledger.is_done(f"listening:{cid}{win_suffix}", out_mp4):
             continue
 
         async def _listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any) -> None:
             t_s, t_e, _ = await stream_mic(listen_wav)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.35)
             enc = recorder.finalize_mp4(
                 out_mp4, trim_start_ms=t_s, trim_end_ms=t_e,
                 avatar_rx_wav_out=out_tel.parent / f"{cid}_avatar_rx.wav",
@@ -704,18 +759,20 @@ async def async_main(args: argparse.Namespace) -> None:
                 case_id=cid, task="listening_126s", system_id="heygen",
                 t_request_sent_ms=t_s, t_utterance_end_ms=t_e,
                 chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
-                notes=f"heygen_full_keepalive45s|avatar_rx_dbfs={enc['avatar_rx_dbfs']}",
+                notes=f"heygen_full_keepalive45s|win={win_suffix}|avatar_rx_dbfs={enc['avatar_rx_dbfs']}",
             )
             out_tel.parent.mkdir(parents=True, exist_ok=True)
             out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
-            ledger.mark_done(f"listening:{cid}", out_mp4, billed_est_s=260.0)
+            ledger.mark_done(f"listening:{cid}{win_suffix}", out_mp4, billed_est_s=240.0)
 
-        el_l = await run_full_mode_session(api_key, avatar_id, ctx_listen, voice_id, "zh", ref_png, _listen_body)
+        el_l = await run_full_mode_session(
+            api_key, avatar_id, ctx_listen_zh, voice_id, "zh", ref_png, _listen_body,
+            warmup_s=0.4 if args.free_115s else 1.2,
+        )
         budget.charge(el_l * 2.0)
 
-    # T5: Barge-In (1s / 2s / 5s, FULL mode)
+    # T5: Barge-In (1s / 2s / 5s, FULL mode) with per-trial ledger resume & merge
     if "t5" in sel_tasks:
-     bi_trials: list[TurnTelemetry] = []
      trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
      src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
      if not src_int.is_file():
@@ -724,12 +781,14 @@ async def async_main(args: argparse.Namespace) -> None:
      for delay_s in (1.0, 2.0, 5.0):
          cid = f"bargein_{int(delay_s)}s"
          out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
+         if ledger.is_done(f"barge_in:{cid}", out_mp4):
+             continue
          trial_box: list[TurnTelemetry] = []
 
          async def _bi_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any) -> None:
              t_req, t_trig_end, _ = await stream_mic(trig_wav)
              t_asst_onset = None
-             deadline = time.monotonic() + 8.0
+             deadline = time.monotonic() + 10.0
              while time.monotonic() < deadline:
                  o = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_trig_end)
                  if o["t_rx_audio_onset_ms"] is not None:
@@ -752,28 +811,28 @@ async def async_main(args: argparse.Namespace) -> None:
                  t_assistant_stop_ms=m_bi["t_assistant_stop_ms"],
                  t_next_reply_first_audio_ms=m_bi["t_next_reply_first_audio_ms"],
                  graceful=m_bi["graceful"], echo_self_trigger_count=m_bi["echo_self_trigger_count"],
-                 notes="client_perceived_webrtc_stop",
+                 notes=f"client_perceived_webrtc_stop|valid={m_bi['valid_trial']}",
              ))
 
          el_bi = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _bi_body)
          budget.charge(el_bi * 2.0)
          if trial_box:
-             bi_trials.append(trial_box[0])
+             merge_bargein_report(args.out_dir / "barge_in/barge_in_report.json", trial_box)
              ledger.mark_done(f"barge_in:{cid}", out_mp4, billed_est_s=el_bi * 2.0)
-     write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
 
-    # T6: Long-180s (LITE WS + 45s keep_alive; --free-115s slices to 115s inside Free 120s cap!)
+    # T6: Long-180s (LITE WS + 45s keep_alive; --free-115s slices to 112.0s inside Free 120s cap!)
     if "t6" in sel_tasks:
      long_wav = args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav"
      if args.free_115s:
-         long_wav = slice_first_n_seconds_wav(long_wav, args.out_dir / "long_180s/_long_115s_zh_16k.wav", 115.0)
+         long_wav = slice_first_n_seconds_wav(long_wav, args.out_dir / "long_180s/_long_112s_zh_16k.wav", 112.0)
      await run_lite_ws_batch(
          api_key, avatar_id, False,
          [("long_180s_zh", long_wav, args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json")],
          "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
+         ledger_suffix=win_suffix, fast_warmup=args.free_115s,
      )
 
-    # T3: StreamEval (compact: 6 speaking + 6 listening; full: 25 speaking + 30 listening)
+    # T3: StreamEval (compact: 6 speaking + 6 listening; skips opening session if already done & chunks <=90s in --free-115s!)
     if args.tier in ("compact", "full") and "t3" in sel_tasks:
         speaking, listening = load_streameval_cases(args.kit_dir, args.tier)
         spk_batch = [
@@ -782,33 +841,44 @@ async def async_main(args: argparse.Namespace) -> None:
         ]
         await run_lite_ws_batch(api_key, avatar_id, False, spk_batch, "streameval", ref_png, net["wan_rtt_ms"], budget, ledger)
 
-        async def _se_listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any) -> None:
-            for r in listening:
-                cid = r["case_id"].replace(".", "_")
-                out_mp4 = args.out_dir / f"streameval_human55/{cid}.mp4"
-                out_tel = args.out_dir / f"streameval_human55/telemetry/{cid}.json"
-                if ledger.is_done(f"streameval:{cid}", out_mp4):
-                    continue
-                wav_p = args.kit_dir / r["audio_relpaths"][0]
-                recorder.reset()
-                t_s, t_e, dur_s = await stream_mic(wav_p)
-                await asyncio.sleep(0.3)
-                enc = recorder.finalize_mp4(
-                    out_mp4, trim_start_ms=t_s, trim_end_ms=t_e,
-                    avatar_rx_wav_out=out_tel.parent / f"{cid}_avatar_rx.wav",
-                    mux_driving_wav=wav_p,
-                )
-                tel = TurnTelemetry(
-                    case_id=cid, task="streameval", system_id="heygen",
-                    t_request_sent_ms=t_s, t_utterance_end_ms=t_e,
-                    chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
-                )
-                out_tel.parent.mkdir(parents=True, exist_ok=True)
-                out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
-                ledger.mark_done(f"streameval:{cid}", out_mp4, billed_est_s=(dur_s + 0.5) * 2.0)
+        pending_lst = [
+            r for r in listening
+            if not ledger.is_done(f"streameval:{r['case_id'].replace('.', '_')}", args.out_dir / f"streameval_human55/{r['case_id'].replace('.', '_')}.mp4")
+        ]
+        if pending_lst:
+            lst_map = {r["case_id"]: r for r in pending_lst}
+            lst_cap_s = 90.0 if args.free_115s else 900.0
+            lst_batches = chunk_cases_by_duration(
+                [(r["case_id"], float(r.get("audio_total_s") or 12.0)) for r in pending_lst],
+                max_session_s=lst_cap_s, gap_s=1.0, warmup_overhead_s=8.0,
+            )
+            for b_ids in lst_batches:
+                batch_rows = [lst_map[c] for c in b_ids]
+                async def _se_listen_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str], _te: Any, _se: Any, _rows: list = batch_rows) -> None:
+                    for r in _rows:
+                        cid = r["case_id"].replace(".", "_")
+                        out_mp4 = args.out_dir / f"streameval_human55/{cid}.mp4"
+                        out_tel = args.out_dir / f"streameval_human55/telemetry/{cid}.json"
+                        wav_p = args.kit_dir / r["audio_relpaths"][0]
+                        recorder.reset()
+                        t_s, t_e, dur_s = await stream_mic(wav_p)
+                        await asyncio.sleep(0.3)
+                        enc = recorder.finalize_mp4(
+                            out_mp4, trim_start_ms=t_s, trim_end_ms=t_e,
+                            avatar_rx_wav_out=out_tel.parent / f"{cid}_avatar_rx.wav",
+                            mux_driving_wav=wav_p,
+                        )
+                        tel = TurnTelemetry(
+                            case_id=cid, task="streameval", system_id="heygen",
+                            t_request_sent_ms=t_s, t_utterance_end_ms=t_e,
+                            chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
+                        )
+                        out_tel.parent.mkdir(parents=True, exist_ok=True)
+                        out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
+                        ledger.mark_done(f"streameval:{cid}", out_mp4, billed_est_s=(dur_s + 0.5) * 2.0)
 
-        el_se = await run_full_mode_session(api_key, avatar_id, ctx_listen, voice_id, "en", ref_png, _se_listen_body)
-        budget.charge(el_se * 2.0)
+                el_se = await run_full_mode_session(api_key, avatar_id, ctx_listen_en, voice_id, "en", ref_png, _se_listen_body)
+                budget.charge(el_se * 2.0)
 
     print(f"[DONE] HeyGen {args.mode}/{args.tier} finished. Total est credits/min: {ledger.total_billed_min()}.")
 

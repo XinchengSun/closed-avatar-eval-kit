@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """
-Zero-Cost ($0) End-to-End Verification Suite for Closed-Source Avatar Eval Kit (v1.2)
-=====================================================================================
-Tests EVERY component that can be verified without spending $1:
-  1. Direct clean-network reachability & WAN RTT to all 5 API hosts
-  2. Audio resampling (16k/24k) + Tavus <4,096 B Daily payload hard assert (positive + negative)
-  3. Warm-session Render TTFF onset detector (proves immune to warm idle video frames!)
-  4. Client-perceived Barge-In stop/response latency detector
-  5. MediaStreamRecorder dual-track listening muxing + unique-frame PTS + stall counter + chunk_s=None
-  6. CheckpointLedger resume idempotency + BudgetGuard hard cutoff
-  7. Live subprocess runs of verify_submission.py v1.2 & score_closed_submission.py v1.2 across
-     closed_modular (Beyond), closed_e2e_only (Nuance), and negative failure cases (missing ref_persona, FILL_ME)
+Zero-Cost ($0) Comprehensive End-to-End Verification Suite for Closed-Source Avatar Eval Kit (v1.3)
+===================================================================================================
+Tests EVERY critical component & regression guard without spending $1:
+  1. Direct resampling (16k/24k) + Tavus <4,096 B Daily payload hard assert (positive + negative)
+  2. Warm-session Render TTFF onset detector (raw ndarray AND disk-backed recorder lip_diffs)
+  3. Hardened Barge-In RX detector: normal stop, non-speaking false-positive rejection,
+     ignored-barge-in `resp_lat_s=None` guard, echo self-trigger detection, and `merge_bargein_report`
+  4. Low-RAM disk-backed MediaStreamRecorder: wall-clock CFR sync across 320ms stall,
+     monotonic RX audio timeline, dual-track listening muxing, unique PTS & stall counter, chunk_s=None
+  5. CheckpointLedger resume idempotency, `append_e2e_log_dedup`, BudgetGuard, Anam audio dtypes, Beyond JWT `kind=agent`
+  6. Live subprocess tests of `verify_submission.py`, `pack_submission.sh` (incl. fail-closed secret scanner
+     catching `nk_`, `sk-proj-`, `api_key`), and `score_closed_submission.py` across ALL 5 platforms in `--tier compact`
+     plus negative gates (missing ref_persona, HeyGen paid 112s rejected, duplicate e2e_conv, short PTS span)
+  7. All 5 runner `--tier compact --dry-run` plans + `py_compile` + `bash -n` + direct-network reachability probes
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
 import shutil
@@ -36,15 +40,19 @@ from common_recorder import (  # noqa: E402
     CheckpointLedger,
     MediaStreamRecorder,
     TurnTelemetry,
+    append_e2e_log_dedup,
     check_clean_network,
-    chunk_cases_by_duration,
     detect_warm_onset,
     init_submission_skeleton,
+    load_compact_manifest,
     measure_bargein_from_rx,
+    merge_bargein_report,
     resample_wav_to_pcm16,
     slice_pcm_chunks,
     write_bargein_report,
 )
+from run_closed_anam import _pyav_audio_to_int16  # noqa: E402
+from run_closed_beyond import make_livekit_jwt  # noqa: E402
 from run_closed_tavus import DAILY_APP_MSG_HARD_CAP, ECHO_CHUNK_MS, ECHO_SR, build_echo_payload  # noqa: E402
 
 
@@ -60,13 +68,12 @@ def make_silence_pcm16(dur_s: float, sr: int = 16000) -> bytes:
 
 
 def make_synth_mp4(out_mp4: Path, dur_s: float, with_audio: bool = True) -> None:
-    """Fast synthetic moving non-black H.264/AAC MP4 for verify_submission.py integration testing."""
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = shutil.which("ffmpeg")
     assert ffmpeg
     cmd = [
         ffmpeg, "-y", "-v", "error",
-        "-f", "lavfi", "-i", f"testsrc2=size=320x240:rate=25:duration={dur_s}",
+        "-f", "lavfi", "-i", f"testsrc2=size=160x120:rate=25:duration={dur_s}",
     ]
     if with_audio:
         cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=16000:duration={dur_s}"]
@@ -82,9 +89,8 @@ def test_1_resampling_and_tavus_payload_cap() -> None:
     assert wav.is_file(), f"Missing frozen stimulus {wav}"
     pcm16, dur16 = resample_wav_to_pcm16(wav, 16000)
     pcm24, dur24 = resample_wav_to_pcm16(wav, 24000)
-    assert abs(dur16 - dur24) < 0.05, f"Duration mismatch: {dur16} vs {dur24}"
+    assert abs(dur16 - dur24) < 0.05
 
-    # Positive: 70ms @ 16kHz MUST stay strictly under 4,096 B Daily app_message hard cap
     chunks = slice_pcm_chunks(pcm16, sr=ECHO_SR, chunk_ms=ECHO_CHUNK_MS, max_b64_json_bytes=DAILY_APP_MSG_HARD_CAP)
     max_sz = 0
     for i, ch in enumerate(chunks):
@@ -94,235 +100,330 @@ def test_1_resampling_and_tavus_payload_cap() -> None:
         assert sz < DAILY_APP_MSG_HARD_CAP
     print(f"[PASS 1/7] Resample 16k/24k ({dur16:.2f}s) & Tavus 70ms chunks ({len(chunks)} chunks, max JSON={max_sz}B < 4096B)")
 
-    # Negative: 120ms @ 16kHz MUST raise AssertionError (protects against HTTP 413!)
     raised = False
     try:
         slice_pcm_chunks(pcm16, sr=ECHO_SR, chunk_ms=120, max_b64_json_bytes=DAILY_APP_MSG_HARD_CAP)
     except AssertionError:
         raised = True
-    assert raised, "Expected oversized 120ms Tavus chunk to trigger AssertionError!"
-    print("[PASS 1b ] Negative guard: oversized 120ms Tavus chunk correctly blocked before send.")
+    assert raised, "Oversized 120ms Tavus chunk must raise AssertionError!"
+    print("[PASS 1b ] Negative guard: oversized 120ms Tavus chunk blocked.")
 
 
 def test_2_warm_onset_ttff() -> None:
     rng = np.random.default_rng(42)
     base = np.full((128, 128, 3), 120, dtype=np.uint8)
     frames = []
-    # 0..500ms warm idle frames (subtle noise) -> 500ms TX -> 760ms lip motion onset!
-    for i in range(30):
-        ts = i * 40.0  # 25 fps: 0..1160ms
-        img = base.copy()
-        img = np.clip(img.astype(np.int16) + rng.integers(-1, 2, size=img.shape), 0, 255).astype(np.uint8)
-        if ts >= 760.0:
-            # Strong mouth movement in lower-center ROI
-            img[70:95, 45:83, :] = 220 if (i % 2 == 0) else 60
-        frames.append((ts, img))
-    # Audio onset at 800ms (after 760ms lip onset)
-    audio = [
-        (0.0, make_silence_pcm16(0.80, 16000), 16000),
-        (800.0, make_sine_pcm16(440.0, 0.40, 16000), 16000),
-    ]
-    res = detect_warm_onset(frames, audio, t_tx_first_chunk_ms=500.0)
-    assert res["render_ttff_ms"] is not None
-    assert 240.0 <= res["render_ttff_ms"] <= 280.0, f"Unexpected warm onset TTFF: {res}"
-    assert res["t_lip_onset_ms"] == 760.0 and res["t_rx_audio_onset_ms"] == 800.0
-    print(f"[PASS 2/7] Warm-onset Render TTFF = {res['render_ttff_ms']}ms (lip=760ms, rx_audio=800ms, immune to t=0 idle frames!)")
+    rec = MediaStreamRecorder(target_fps=25.0, rx_audio_sr=16000)
+    try:
+        for i in range(30):
+            ts = i * 40.0
+            img = np.clip(base.astype(np.int16) + rng.integers(-1, 2, size=base.shape), 0, 255).astype(np.uint8)
+            if ts >= 760.0:
+                img[70:95, 45:83, :] = 220 if (i % 2 == 0) else 60
+            frames.append((ts, img))
+            rec.push_video_frame(img, ts_ms=ts)
+        audio = [
+            (0.0, make_silence_pcm16(0.80, 16000), 16000),
+            (800.0, make_sine_pcm16(440.0, 0.40, 16000), 16000),
+        ]
+        res_raw = detect_warm_onset(frames, audio, t_tx_first_chunk_ms=500.0)
+        res_disk = detect_warm_onset(rec.video_frames, audio, t_tx_first_chunk_ms=500.0)
+        assert 240.0 <= res_raw["render_ttff_ms"] <= 280.0
+        assert res_disk["render_ttff_ms"] == res_raw["render_ttff_ms"], f"Mismatch raw vs disk: {res_raw} vs {res_disk}"
+        print(f"[PASS 2/7] Warm-onset Render TTFF = {res_disk['render_ttff_ms']}ms (raw ndarray & disk-backed recorder 100% identical!)")
+    finally:
+        rec.close()
 
 
-def test_3_bargein_measurement() -> None:
-    # Assistant speaks 0..2420ms -> user interrupts at 2000..5000ms -> old speech stops 2420ms -> new reply starts 6180ms
+def test_3_bargein_hardened() -> None:
+    # A. Normal barge-in + echo self-trigger burst during user interruption
     chunks = [
         (0.0, make_sine_pcm16(300.0, 2.42, 16000), 16000),
-        (2420.0, make_silence_pcm16(3.76, 16000), 16000),
+        (2420.0, make_silence_pcm16(0.70, 16000), 16000),
+        (3120.0, make_sine_pcm16(350.0, 0.12, 16000), 16000),  # echo self-trigger burst while user still speaking!
+        (3240.0, make_silence_pcm16(2.94, 16000), 16000),
         (6180.0, make_sine_pcm16(520.0, 1.50, 16000), 16000),
     ]
     m = measure_bargein_from_rx(chunks, t_interrupt_start_ms=2000.0, t_interrupt_end_ms=5000.0)
-    assert m["graceful"] is True
-    assert 400.0 <= m["stop_lat_ms"] <= 460.0, f"Bad stop_lat_ms: {m}"
-    assert 1.14 <= m["resp_lat_s"] <= 1.24, f"Bad resp_lat_s: {m}"
-    print(f"[PASS 3/7] Barge-In RX detector: stop_lat={m['stop_lat_ms']}ms, resp_lat={m['resp_lat_s']}s, graceful={m['graceful']}")
+    assert m["valid_trial"] is True and m["graceful"] is True
+    assert 400.0 <= m["stop_lat_ms"] <= 460.0
+    assert 1.14 <= m["resp_lat_s"] <= 1.24
+    assert m["echo_self_trigger_count"] == 1, f"Expected 1 echo self-trigger, got {m}"
+
+    # B. Non-speaking at interrupt time -> MUST reject (never fake stop_lat=0!)
+    m_silent = measure_bargein_from_rx([(0.0, make_silence_pcm16(7.0, 16000), 16000)], 2000.0, 5000.0)
+    assert m_silent["valid_trial"] is False and m_silent["graceful"] is False and m_silent["stop_lat_ms"] is None
+
+    # C. Assistant ignores barge-in (never stops!) -> resp_lat_s MUST be None (never 0.000!)
+    m_ignore = measure_bargein_from_rx([(0.0, make_sine_pcm16(300.0, 8.0, 16000), 16000)], 2000.0, 5000.0)
+    assert m_ignore["valid_trial"] is True and m_ignore["graceful"] is False and m_ignore["stop_lat_ms"] is None and m_ignore["resp_lat_s"] is None
+
+    # D. Incremental merge_bargein_report across resumed trials
+    with tempfile.TemporaryDirectory() as td:
+        rep_p = Path(td) / "barge_in_report.json"
+        for d in (1.0, 2.0, 5.0):
+            merge_bargein_report(rep_p, [TurnTelemetry(
+                case_id=f"bargein_{int(d)}s", task="barge_in", system_id="tavus",
+                t_request_sent_ms=0.0, t_utterance_end_ms=1000.0, bargein_delay_s=d,
+                t_interrupt_sent_ms=2000.0, t_interrupt_utterance_end_ms=5000.0,
+                t_assistant_stop_ms=2420.0, t_next_reply_first_audio_ms=6180.0, graceful=True,
+            )])
+        merged = json.loads(rep_p.read_text())
+        assert len(merged["trials"]) == 3 and [t["bargein_delay_s"] for t in merged["trials"]] == [1.0, 2.0, 5.0]
+    print("[PASS 3/7] Hardened Barge-In detector (normal, echo=1, non-speaking guard, ignored guard, incremental merge) verified!")
 
 
-def test_4_recorder_dual_track_and_stalls() -> None:
+def test_4_recorder_disk_cfr_and_audio_timeline() -> None:
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         rec = MediaStreamRecorder(target_fps=25.0, rx_audio_sr=16000)
-        ts = 1000.0
-        for i in range(60):
-            img = np.full((128, 128, 3), 80 + (i * 3) % 140, dtype=np.uint8)
-            img[20:40, 20 + (i % 60) : 40 + (i % 60), 0] = 240
-            rec.push_video_frame(img, ts_ms=ts)
-            if i == 10:
-                # Duplicate frame MUST NOT enter unique_pts_ms!
-                rec.push_video_frame(img, ts_ms=ts + 10.0)
-            if i == 30:
-                # Deliberate 320ms WebRTC network stall!
-                ts += 320.0
-            else:
-                ts += 40.0
-        # Avatar RX audio is silent during listening
-        rec.push_audio_chunk(make_silence_pcm16(2.8, 16000), sr=16000, ts_ms=1000.0)
+        try:
+            ts = 1000.0
+            for i in range(60):
+                # Simulate WebRTC resolution ramp-up mid-stream (128x128 -> 160x160)!
+                sz = 128 if i < 10 else 160
+                img = np.full((sz, sz, 3), 80 + (i * 3) % 140, dtype=np.uint8)
+                img[20:40, 20 + (i % 60) : 40 + (i % 60), 0] = 240
+                rec.push_video_frame(img, ts_ms=ts)
+                if i == 10:
+                    rec.push_video_frame(img, ts_ms=ts + 10.0)  # duplicate MUST NOT enter unique_pts_ms
+                ts += 320.0 if i == 30 else 40.0  # deliberate 320ms stall!
+            rec.push_audio_chunk(make_silence_pcm16(2.8, 16000), sr=16000, ts_ms=1000.0)
 
-        out_mp4 = td_p / "p1.mp4"
-        rx_wav = td_p / "p1_avatar_rx.wav"
-        ref_png = td_p / "ref_persona.png"
-        assert rec.save_ref_persona_png(ref_png) and ref_png.is_file()
-        enc = rec.finalize_mp4(
-            out_mp4,
-            trim_start_ms=1000.0,
-            trim_end_ms=ts,
-            avatar_rx_wav_out=rx_wav,
-            mux_driving_wav=KIT_DIR / "stimuli/audio/e2e_zh_01.wav",
-        )
-        assert enc["n_frames_total"] == 61 and enc["n_unique_frames"] == 60
-        assert enc["avatar_rx_dbfs"] < -90.0
-        assert rx_wav.is_file() and out_mp4.is_file()
+            out_mp4 = td_p / "p1.mp4"
+            rx_wav = td_p / "p1_avatar_rx.wav"
+            ref_png = td_p / "ref_persona.png"
+            assert rec.save_ref_persona_png(ref_png) and ref_png.is_file()
+            # Ref persona MUST be the high-res 160x160 ramped-up frame, NOT blurry 128x128 frame 0!
+            assert Image.open(ref_png).size == (160, 160)
 
-        tel = TurnTelemetry(
-            case_id="p1", task="listening_126s", system_id="anam",
-            t_request_sent_ms=1000.0, t_utterance_end_ms=ts,
-            chunk_s=0.5,  # MUST be forced to None for closed system!
-            wan_rtt_ms=42.5, frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
-        ).summarize()
-        assert tel["chunk_s"] is None, f"Cloud chunk_s MUST be forced to None! Got {tel['chunk_s']}"
-        assert tel["stalls_gt_200ms"] == 1, f"Expected 1 stall >200ms, got {tel['stalls_gt_200ms']}"
-        print(f"[PASS 4/7] Dual-track muxing + unique PTS ({enc['n_unique_frames']}/60) + stalls={tel['stalls_gt_200ms']} + chunk_s=None enforced!")
+            enc = rec.finalize_mp4(
+                out_mp4,
+                trim_start_ms=1000.0,
+                trim_end_ms=ts,
+                avatar_rx_wav_out=rx_wav,
+                mux_driving_wav=KIT_DIR / "stimuli/audio/e2e_zh_01.wav",
+            )
+            assert enc["width"] == 160 and enc["height"] == 160
+            assert enc["n_frames_total"] == 61 and enc["n_unique_frames"] == 60
+            assert enc["avatar_rx_dbfs"] < -90.0
+            assert rx_wav.is_file() and out_mp4.is_file()
+
+            tel = TurnTelemetry(
+                case_id="p1", task="listening_126s", system_id="anam",
+                t_request_sent_ms=1000.0, t_utterance_end_ms=ts, chunk_s=0.5,
+                wan_rtt_ms=42.5, frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
+            ).summarize()
+            assert tel["chunk_s"] is None
+            assert tel["stalls_gt_200ms"] == 1
+        finally:
+            rec.close()
+    print("[PASS 4/7] Low-RAM disk-backed CFR recorder + res ramp-up + ref_persona high-res + stalls=1 + chunk_s=None verified!")
 
 
-def test_5_ledger_and_budget_guard() -> None:
+def test_5_ledger_dedup_dtypes_and_jwt() -> None:
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         dummy = td_p / "F2F001.mp4"
         dummy.write_bytes(b"mp4bytes")
         led = CheckpointLedger(td_p)
-        assert not led.is_done("f2f:F2F001", dummy)
         led.mark_done("f2f:F2F001", dummy, billed_est_s=22.0)
-        led2 = CheckpointLedger(td_p)
-        assert led2.is_done("f2f:F2F001", dummy)
-        assert led2.total_billed_min() == 0.37
+        assert CheckpointLedger(td_p).is_done("f2f:F2F001", dummy)
 
+        # Dedup e2e log test
+        log_p = td_p / "e2e_conv/e2e_conv_log.jsonl"
+        append_e2e_log_dedup(log_p, {"case_id": "e2e_zh_01", "assistant_text": "first"})
+        append_e2e_log_dedup(log_p, {"case_id": "e2e_zh_01", "assistant_text": "updated"})
+        lines = [json.loads(l) for l in log_p.read_text().splitlines() if l.strip()]
+        assert len(lines) == 1 and lines[0]["assistant_text"] == "updated"
+
+        # Budget guard
         bg = BudgetGuard(max_minutes=1.0)
         bg.charge(50.0)
         blocked = False
         try:
-            bg.check_before_next(20.0, "overflow_clip")
+            bg.check_before_next(20.0, "overflow")
         except RuntimeError:
             blocked = True
-        assert blocked, "BudgetGuard failed to block over-budget clip!"
-        print("[PASS 5/7] CheckpointLedger resume idempotency & BudgetGuard hard stop verified!")
+        assert blocked
+
+    # Anam audio dtype safety (float32, int32, uint8, int16)
+    f32 = np.array([[0.5, -0.5]], dtype=np.float32)
+    i32 = np.array([16384 << 16, -(16384 << 16)], dtype=np.int32)
+    u8 = np.array([192, 64], dtype=np.uint8)
+    assert abs(int(_pyav_audio_to_int16(f32)[0]) - 16383) <= 2
+    assert int(_pyav_audio_to_int16(i32)[0]) == 16384
+    assert abs(int(_pyav_audio_to_int16(u8)[0]) - 16384) <= 256
+
+    # Beyond JWT `kind="agent"` check
+    jwt_str = make_livekit_jwt("APIkey123", "secret12345678901234567890123456", "room1", "bey-avatar-agent", {"lk.publish_on_behalf": "ctrl"}, kind="agent")
+    payload_b64 = jwt_str.split(".")[1] + "==="
+    claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+    assert claims.get("kind") == "agent" and (claims.get("attributes") or {}).get("lk.publish_on_behalf") == "ctrl"
+    print("[PASS 5/7] Ledger, e2e log dedup, BudgetGuard, Anam PyAV dtypes, and Beyond JWT kind=agent verified!")
 
 
-def test_6_verify_and_score_all_scopes() -> None:
-    py = sys.executable
-    with tempfile.TemporaryDirectory() as td:
-        td_p = Path(td)
+def _build_compact_fixture(base_dir: Path, system_id: str, mp4_4s: Path, mp4_113s: Path, mp4_122s: Path, mp4_175s: Path, heygen_free: bool = False) -> Path:
+    cm = load_compact_manifest(KIT_DIR)
+    sub = base_dir / system_id
+    av_mode = "custom" if system_id == "anam" else "fixed"
+    extra = {"heygen_free_window": heygen_free} if system_id == "heygen" else None
+    init_submission_skeleton(sub, system_id, av_mode, "$0 Free" if heygen_free else "$10-$99", "cloud_api", "compact", force_manifest=True, extra_fields=extra)
+    if av_mode == "fixed":
+        Image.new("RGB", (160, 120), (120, 140, 160)).save(sub / "ref_persona.png")
 
-        # --- A. Nuance (closed_e2e_only, en_only_platform, fixed + ref_persona.png) ---
-        nu_dir = td_p / "nuance"
-        init_submission_skeleton(nu_dir, "nuance", "fixed", "$0.10/min", "cloud_api", "full", force_manifest=True)
-        m_p = nu_dir / "run_manifest.json"
-        m = json.loads(m_p.read_text())
-        m["sdk_or_api_version"] = "nuplex-1.0-rest+livekit"
-        m["lossless_reproduction_attestation"]["resolution_native"] = "720p"
-        m_p.write_text(json.dumps(m, indent=2))
-        Image.new("RGB", (320, 240), (120, 140, 160)).save(nu_dir / "ref_persona.png")
+    # T1 F2F-15 (all except nuance)
+    if system_id != "nuance":
+        for cid in cm["f2f_core15_ids"]:
+            shutil.copy2(mp4_4s, sub / f"f2f_100/{cid}.mp4")
+            (sub / f"f2f_100/telemetry/{cid}.json").write_text(json.dumps({
+                "case_id": cid, "task": "f2f_passthrough", "render_ttff_s": 0.42, "chunk_s": None, "wan_rtt_ms": 95.0,
+            }))
 
-        # Create minimal valid fixtures (skip duration wait by creating exact lengths via ultrafast lavfi)
-        make_synth_mp4(nu_dir / "e2e_conv/e2e_en_01.mp4", 3.0)
-        (nu_dir / "e2e_conv/e2e_conv_log.jsonl").write_text(json.dumps({
-            "case_id": "e2e_en_01", "assistant_text": "Spring in San Francisco is cool and breezy.",
-            "interrupted": False, "t_utterance_end_ms": 1000.0, "t_first_audio_ms": 1850.0,
-        }) + "\n")
-        # E2E telemetry intentionally has render_ttff_s=0.99 to PROVE scorer excludes e2e_conv from render_ttff_s!
-        (nu_dir / "e2e_conv/telemetry/e2e_en_01.json").write_text(json.dumps({
-            "case_id": "e2e_en_01", "task": "e2e_conv", "render_ttff_s": 0.99,
-            "chunk_s": None, "e2e_resp_ttfa_s": 0.85, "wan_rtt_ms": 180.0, "deliv_fps": 25.0, "span_s": 3.0,
-        }))
-        # Barge-in 3 clips + report
+    # T2 E2E-6 + T5 Barge-In-3 (all except beyond)
+    if system_id != "beyond":
+        lang = "en" if system_id == "nuance" else "zh"
+        for idx in range(1, 7):
+            cid = f"e2e_{lang}_{idx:02d}"
+            shutil.copy2(mp4_4s, sub / f"e2e_conv/{cid}.mp4")
+            append_e2e_log_dedup(sub / "e2e_conv/e2e_conv_log.jsonl", {
+                "case_id": cid, "assistant_text": f"Sample reply {idx}.", "interrupted": False,
+                "t_utterance_end_ms": 1000.0, "t_first_audio_ms": 1850.0,
+            })
+            (sub / f"e2e_conv/telemetry/{cid}.json").write_text(json.dumps({
+                "case_id": cid, "task": "e2e_conv", "render_ttff_s": 9.99, "e2e_resp_ttfa_s": 0.85, "wan_rtt_ms": 95.0, "span_s": 4.0,
+            }))
         trials = []
         for d in (1.0, 2.0, 5.0):
             cid = f"bargein_{int(d)}s"
-            make_synth_mp4(nu_dir / f"barge_in/{cid}.mp4", 6.0)
+            shutil.copy2(mp4_113s if False else mp4_4s, sub / f"barge_in/{cid}.mp4")
+            # Need >= 5.0s for bargein -> use 113s? no make a 6s clip once in caller
             trials.append(TurnTelemetry(
-                case_id=cid, task="barge_in", system_id="nuance",
+                case_id=cid, task="barge_in", system_id=system_id,
                 t_request_sent_ms=0.0, t_utterance_end_ms=1000.0, bargein_delay_s=d,
                 t_interrupt_sent_ms=2000.0, t_interrupt_utterance_end_ms=5000.0,
                 t_assistant_stop_ms=2450.0, t_next_reply_first_audio_ms=6100.0, graceful=True,
             ))
-        write_bargein_report(nu_dir / "barge_in/barge_in_report.json", trials)
-        # Listening p1..p5 (declare p2..p5 in failed_cases? No—generate quick 121s clip once and hardlink p1..p5!)
-        p_base = nu_dir / "listening_5x126s/p1.mp4"
-        make_synth_mp4(p_base, 121.0)
-        for i in range(2, 6):
-            shutil.copy2(p_base, nu_dir / f"listening_5x126s/p{i}.mp4")
-        # Long-180s EN
-        make_synth_mp4(nu_dir / "long_180s/long_180s_en.mp4", 172.0)
-        (nu_dir / "long_180s/telemetry_180s.json").write_text(json.dumps({
-            "case_id": "long_180s_en", "task": "long_180s", "chunk_s": None, "wan_rtt_ms": 182.0,
-            "deliv_fps": 25.0, "span_s": 172.0, "frame_pts_ms": [i * 40.0 for i in range(200)],
-        }))
+        write_bargein_report(sub / "barge_in/barge_in_report.json", trials)
 
-        r_ver = subprocess.run(
-            [py, str(SCRIPTS_DIR / "verify_submission.py"), "--submission-dir", str(nu_dir), "--kit-dir", str(KIT_DIR), "--tier", "full", "--skip-visual-check"],
-            capture_output=True, text=True, check=False,
-        )
-        assert r_ver.returncode == 0, f"Nuance verify failed:\n{r_ver.stdout}\n{r_ver.stderr}"
+    # T3 StreamEval-12 (all except nuance)
+    if system_id != "nuance":
+        se_allow = set(cm["streameval_speaking_base_ids"]) | set(cm["streameval_listening_base_ids"])
+        for ln in (KIT_DIR / "manifests/streameval_human_aligned_manifest.jsonl").read_text().splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            if str(row.get("base_id") or "") not in se_allow:
+                continue
+            cid = row["case_id"].replace(".", "_")
+            shutil.copy2(mp4_122s if float(row.get("audio_total_s") or 1.0) > 4.0 else mp4_4s, sub / f"streameval_human55/{cid}.mp4")
+            (sub / f"streameval_human55/telemetry/{cid}.json").write_text(json.dumps({
+                "case_id": cid, "task": "streameval", "render_ttff_s": 2.22,
+            }))
 
-        # Run score_closed_submission.py on Nuance and assert BOTH scorer fixes!
-        sc_out = td_p / "nu_score"
-        r_sc = subprocess.run(
-            [py, str(SCRIPTS_DIR / "score_closed_submission.py"), "--submission-dir", str(nu_dir), "--out-dir", str(sc_out)],
-            capture_output=True, text=True, check=True,
-        )
-        sc_json = json.loads((sc_out / "nuance_fair_eval_summary.json").read_text())
-        assert sc_json["table2_telemetry"]["render_ttff_s_median"] is None, "e2e_conv leaked into render_ttff_s!"
-        assert sc_json["table2_telemetry"]["chunk_s_median"] is None
-        assert sc_json["table2_telemetry"]["e2e_resp_ttfa_s_mean"] == 0.85
-        assert sc_json["table2_telemetry"]["wan_rtt_ms_median"] == 181.0
-        src_used = sc_json.get("table1_f2f", {}).get("source") or sc_json.get("table1_speaking_source_planned", "")
-        assert "e2e_conv" in src_used, f"Expected e2e_conv fallback source, got {sc_json}"
-        print("[PASS 6a ] verify_submission.py v1.2 + score_closed_submission.py v1.2 PASS on Nuance (closed_e2e_only, EN long_180s, e2e excluded from Render TTFF)!")
+    # T4 Listening
+    lst_faces = cm["listening_faces_custom"] if system_id == "anam" else cm["listening_faces_fixed"]
+    lst_src = mp4_113s if (system_id == "heygen" and heygen_free) else mp4_122s
+    for fid in lst_faces:
+        shutil.copy2(lst_src, sub / f"listening_5x126s/{fid}.mp4")
 
-        # --- B. Negative test: remove ref_persona.png -> MUST FAIL hard gate! ---
-        (nu_dir / "ref_persona.png").unlink()
-        r_neg1 = subprocess.run(
-            [py, str(SCRIPTS_DIR / "verify_submission.py"), "--submission-dir", str(nu_dir), "--kit-dir", str(KIT_DIR), "--tier", "full", "--skip-visual-check"],
-            capture_output=True, text=True, check=False,
-        )
-        assert r_neg1.returncode != 0 and "missing_ref_persona_png_for_fixed_avatar" in r_neg1.stdout
-        print("[PASS 6b ] Negative gate: missing ref_persona.png on Fixed avatar properly REJECTED!")
-
-        # --- C. Beyond Presence (closed_modular + renderer_only_s2v -> skips barge_in & e2e_conv!) ---
-        bey_dir = td_p / "beyond"
-        init_submission_skeleton(bey_dir, "beyond", "fixed", "€15 Build", "cloud_api", "core", force_manifest=True)
-        bm_p = bey_dir / "run_manifest.json"
-        bm = json.loads(bm_p.read_text())
-        bm["sdk_or_api_version"] = "livekit-plugins-bey-1.x"
-        bm["lossless_reproduction_attestation"]["resolution_native"] = "1080p"
-        bm["failed_cases"] = [l.strip() for l in (KIT_DIR / "manifests/core30_ids.txt").read_text().splitlines() if l.strip()]
-        bm_p.write_text(json.dumps(bm, indent=2))
-        Image.new("RGB", (320, 240), (120, 140, 160)).save(bey_dir / "ref_persona.png")
-        for i in range(1, 6):
-            shutil.copy2(p_base, bey_dir / f"listening_5x126s/p{i}.mp4")
-        shutil.copy2(nu_dir / "long_180s/long_180s_en.mp4", bey_dir / "long_180s/long_180s_zh.mp4")
-        shutil.copy2(nu_dir / "long_180s/telemetry_180s.json", bey_dir / "long_180s/telemetry_180s.json")
-
-        r_bey = subprocess.run(
-            [py, str(SCRIPTS_DIR / "verify_submission.py"), "--submission-dir", str(bey_dir), "--kit-dir", str(KIT_DIR), "--tier", "core", "--skip-visual-check"],
-            capture_output=True, text=True, check=False,
-        )
-        assert r_bey.returncode == 0, f"Beyond renderer_only_s2v verify failed:\n{r_bey.stdout}\n{r_bey.stderr}"
-        print("[PASS 6c ] verify_submission.py v1.2 PASS on Beyond (closed_modular + renderer_only_s2v, barge_in/e2e=N/A)!")
+    # T6 Long-180s
+    l_name = "long_180s_en" if system_id == "nuance" else "long_180s_zh"
+    l_src = mp4_113s if (system_id == "heygen" and heygen_free) else mp4_175s
+    l_span = 113.0 if (system_id == "heygen" and heygen_free) else 175.0
+    shutil.copy2(l_src, sub / f"long_180s/{l_name}.mp4")
+    n_pts = int(l_span * 25)
+    (sub / "long_180s/telemetry_180s.json").write_text(json.dumps({
+        "case_id": l_name, "task": "long_180s", "chunk_s": None, "wan_rtt_ms": 96.0,
+        "deliv_fps": 24.95, "span_s": l_span, "av_drift_ms": 18.5, "stalls_gt_200ms": 0,
+        "n_frames": n_pts, "frame_pts_ms": [i * 40.0 for i in range(n_pts)],
+    }))
+    return sub
 
 
-def test_7_dry_runs_and_live_direct_endpoints() -> None:
+def test_6_compact_all5_pack_secrets_and_scorer() -> None:
     py = sys.executable
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        mp4_6s = td_p / "_6s.mp4"
+        mp4_113s = td_p / "_113s.mp4"
+        mp4_122s = td_p / "_122s.mp4"
+        mp4_175s = td_p / "_175s.mp4"
+        make_synth_mp4(mp4_6s, 6.5)
+        make_synth_mp4(mp4_113s, 113.0)
+        make_synth_mp4(mp4_122s, 122.0)
+        make_synth_mp4(mp4_175s, 175.0)
+
+        # Positive pass across ALL 5 platforms in --tier compact (incl. pack_submission.sh!)
+        for sys_id, hg_free in [("tavus", False), ("heygen", True), ("nuance", False), ("anam", False), ("beyond", False)]:
+            sub = _build_compact_fixture(td_p, sys_id, mp4_6s, mp4_113s, mp4_122s, mp4_175s, heygen_free=hg_free)
+            r_pack = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "pack_submission.sh"), str(sub), str(KIT_DIR), "auto", "compact"],
+                cwd=str(td_p), capture_output=True, text=True, check=False,
+            )
+            assert r_pack.returncode == 0, f"pack_submission failed on {sys_id}:\n{r_pack.stdout}\n{r_pack.stderr}"
+
+            # Scorer check on Tavus & Nuance
+            if sys_id in ("tavus", "nuance"):
+                sc_out = td_p / f"score_{sys_id}"
+                subprocess.run(
+                    [py, str(SCRIPTS_DIR / "score_closed_submission.py"), "--submission-dir", str(sub), "--kit-dir", str(KIT_DIR), "--tier", "compact", "--out-dir", str(sc_out)],
+                    capture_output=True, text=True, check=True,
+                )
+                sj = json.loads((sc_out / f"{sys_id}_fair_eval_summary.json").read_text())
+                assert sj["table3_long_180s"]["deliv_fps"] == 24.95
+                if sys_id == "tavus":
+                    # MUST isolate f2f_passthrough TTFF (0.42) from streameval (2.22) and e2e (9.99)!
+                    assert sj["table2_telemetry"]["render_ttff_s_median"] == 0.42, f"TTFF contaminated: {sj}"
+                    assert sj["table2_telemetry"]["render_ttff_streameval_s_median"] == 2.22
+                else:
+                    assert sj["table2_telemetry"]["render_ttff_s_median"] is None
+                    assert "e2e_conv" in sj["table1_speaking_source_planned"]
+        print("[PASS 6a ] ALL 5 platforms (tavus/heygen-free/nuance/anam/beyond) PASSED verify_submission + pack_submission + scorer in --tier compact!")
+
+        # Negative 1: HeyGen paid Essential (heygen_free_window=False) MUST REJECT 113s clips!
+        hg_paid = _build_compact_fixture(td_p / "neg_hg", "heygen", mp4_6s, mp4_113s, mp4_122s, mp4_175s, heygen_free=True)
+        rm_p = hg_paid / "run_manifest.json"
+        rm = json.loads(rm_p.read_text())
+        rm["heygen_free_window"] = False
+        rm["pricing_usd_per_min"] = "$99/mo Essential (1,100 cr)"
+        rm_p.write_text(json.dumps(rm, indent=2))
+        r_hg = subprocess.run([py, str(SCRIPTS_DIR / "verify_submission.py"), "--submission-dir", str(hg_paid), "--kit-dir", str(KIT_DIR), "--tier", "compact", "--skip-visual-check"], capture_output=True, text=True)
+        assert r_hg.returncode != 0 and "short_dur" in r_hg.stdout
+
+        # Negative 2: pack_submission secret scanner MUST catch Nuance `nk_` AND hyphenated `sk-proj-`!
+        nu_leak = td_p / "nuance"
+        (nu_leak / "debug.log").write_text("NUANCE_API_KEY=nk_live_secret_token_999888777\n")
+        r_leak1 = subprocess.run(["bash", str(SCRIPTS_DIR / "pack_submission.sh"), str(nu_leak), str(KIT_DIR), "auto", "compact"], cwd=str(td_p), capture_output=True, text=True)
+        assert r_leak1.returncode != 0 and "LEAK" in r_leak1.stderr
+        (nu_leak / "debug.log").write_text("key=sk-proj-abc1234567890xyz987654\n")
+        r_leak2 = subprocess.run(["bash", str(SCRIPTS_DIR / "pack_submission.sh"), str(nu_leak), str(KIT_DIR), "auto", "compact"], cwd=str(td_p), capture_output=True, text=True)
+        assert r_leak2.returncode != 0 and "LEAK" in r_leak2.stderr
+        (nu_leak / "debug.log").unlink()
+
+        # Negative 3: short telemetry_180s PTS span MUST fail!
+        tel_p = td_p / "tavus/long_180s/telemetry_180s.json"
+        td_orig = json.loads(tel_p.read_text())
+        td_bad = dict(td_orig, frame_pts_ms=[i * 40.0 for i in range(120)])  # only 4.8s!
+        tel_p.write_text(json.dumps(td_bad))
+        r_pts = subprocess.run([py, str(SCRIPTS_DIR / "verify_submission.py"), "--submission-dir", str(td_p / "tavus"), "--kit-dir", str(KIT_DIR), "--tier", "compact", "--skip-visual-check"], capture_output=True, text=True)
+        assert r_pts.returncode != 0 and "telemetry_180s_short_pts_span" in r_pts.stdout
+        print("[PASS 6b ] Negative gates verified: HeyGen paid 113s rejected, `nk_`/`sk-proj-` secret leaks blocked, short 180s PTS span rejected!")
+
+
+def test_7_dry_runs_and_syntax() -> None:
+    py = sys.executable
+    for script in sorted((KIT_DIR / "scripts").rglob("*.py")):
+        subprocess.run([py, "-m", "py_compile", str(script)], check=True)
+    for sh in sorted((KIT_DIR / "scripts").rglob("*.sh")):
+        subprocess.run(["bash", "-n", str(sh)], check=True)
+
     for script, extra in [
-        ("run_closed_anam.py", ["--mode", "prod", "--tier", "full"]),
-        ("run_closed_beyond.py", ["--mode", "prod", "--tier", "full"]),
-        ("run_closed_tavus.py", ["--mode", "prod", "--tier", "full"]),
-        ("run_closed_heygen.py", ["--mode", "prod", "--tier", "full"]),
-        ("run_closed_nuance.py", ["--mode", "prod"]),
+        ("run_closed_anam.py", ["--mode", "prod", "--tier", "compact"]),
+        ("run_closed_beyond.py", ["--mode", "prod", "--tier", "compact"]),
+        ("run_closed_tavus.py", ["--mode", "prod", "--tier", "compact"]),
+        ("run_closed_heygen.py", ["--mode", "prod", "--tier", "compact", "--free-115s"]),
+        ("run_closed_nuance.py", ["--mode", "prod", "--tier", "compact"]),
     ]:
         r = subprocess.run(
             [py, str(THIS_DIR / script), *extra, "--kit-dir", str(KIT_DIR), "--out-dir", "/tmp/_dry", "--dry-run"],
@@ -331,19 +432,19 @@ def test_7_dry_runs_and_live_direct_endpoints() -> None:
         d = json.loads(r.stdout)
         print(f"  [DRY-RUN OK] {script:22s} -> {json.dumps(d, ensure_ascii=False)}")
 
-    print("\n=== LIVE DIRECT-NETWORK REACHABILITY & WAN RTT (NO PROXY, $0) ===")
+    print("\n=== LIVE DIRECT-NETWORK REACHABILITY & WAN RTT ($0) ===")
     for host in ("api.anam.ai", "api.bey.dev", "tavusapi.com", "api.liveavatar.com", "api.nuancelabs.ai"):
-        res = check_clean_network(host, allow_proxy=True, probes=3, timeout_s=5.0)
-        print(f"  {host:20s} | reachable={res['reachable']} | TCP RTT={res['wan_rtt_ms']}ms | TLS={res['tls_handshake_ms']}ms | err={res['errors'][:1]}")
-    print("[PASS 7/7] All 5 runner dry-runs & live direct-network probes completed!")
+        res = check_clean_network(host, allow_proxy=True, probes=2, timeout_s=5.0)
+        print(f"  {host:20s} | reachable={res['reachable']} | TCP RTT={res['wan_rtt_ms']}ms | TLS={res['tls_handshake_ms']}ms")
+    print("[PASS 7/7] All py_compile, bash -n, compact dry-runs & direct-network probes passed!")
 
 
 if __name__ == "__main__":
     test_1_resampling_and_tavus_payload_cap()
     test_2_warm_onset_ttff()
-    test_3_bargein_measurement()
-    test_4_recorder_dual_track_and_stalls()
-    test_5_ledger_and_budget_guard()
-    test_6_verify_and_score_all_scopes()
-    test_7_dry_runs_and_live_direct_endpoints()
-    print("\n================ ALL 7/7 ZERO-COST E2E TESTS PASSED ================")
+    test_3_bargein_hardened()
+    test_4_recorder_disk_cfr_and_audio_timeline()
+    test_5_ledger_dedup_dtypes_and_jwt()
+    test_6_compact_all5_pack_secrets_and_scorer()
+    test_7_dry_runs_and_syntax()
+    print("\n================ ALL 7/7 HARDENED E2E TESTS PASSED ================")

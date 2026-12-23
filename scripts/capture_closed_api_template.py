@@ -204,6 +204,8 @@ def init_submission_skeleton(
     execution_mode: str,
     tier: str,
     force_manifest: bool = False,
+    extra_fields: dict[str, Any] | None = None,
+    update_existing: dict[str, Any] | None = None,
 ) -> None:
     is_open_heavy = system_id in OPEN_HEAVY_SYSTEMS
     is_beyond = system_id == "beyond"
@@ -289,16 +291,26 @@ def init_submission_skeleton(
         "failed_cases": [],
         "fair_eval_rules_acked": True,
     }
+    if extra_fields:
+        manifest.update(extra_fields)
     mp = out_dir / "run_manifest.json"
     if mp.exists() and not force_manifest:
-        print(f"[WARN] {mp} already exists; keeping existing file (pass --force-manifest to overwrite).", file=sys.stderr)
+        if update_existing:
+            try:
+                cur = json.loads(mp.read_text(encoding="utf-8"))
+                cur.update(update_existing)
+                mp.write_text(json.dumps(cur, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+        else:
+            print(f"[WARN] {mp} already exists; keeping existing file (pass --force-manifest to overwrite).", file=sys.stderr)
     else:
         mp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[INIT] Submission skeleton ready at {out_dir} (eval_scope={manifest['eval_scope']}, tier={tier})")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Unified Avatar Fair Evaluation Capture & Telemetry Harness (v1.1)")
+    ap = argparse.ArgumentParser(description="Unified Avatar Fair Evaluation Capture & Telemetry Harness (v1.3)")
     ap.add_argument("--system", required=True, choices=ALL_SYSTEMS)
     ap.add_argument("--avatar-mode", required=True, choices=["fixed", "custom"])
     ap.add_argument(
@@ -314,7 +326,7 @@ def main() -> None:
     )
     ap.add_argument("--kit-dir", type=Path, default=Path("./eval_ws"))
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--tier", choices=["core", "full"], default="core")
+    ap.add_argument("--tier", choices=["compact", "core", "full"], default="compact")
     ap.add_argument("--plan-cost", default="TBD")
     ap.add_argument("--force-manifest", action="store_true", help="Overwrite existing run_manifest.json")
     ap.add_argument("--init-only", action="store_true", help="Create standardized submission directory & manifest only")

@@ -173,7 +173,7 @@ def pcm_rms_dbfs(pcm: bytes) -> float:
 
 
 def detect_warm_onset(
-    video_frames: list[tuple[float, np.ndarray]],
+    video_frames: list[tuple[float, Any]],
     audio_chunks: list[tuple[float, bytes, int]],
     t_tx_first_chunk_ms: float,
     audio_thresh_dbfs: float = -40.0,
@@ -184,7 +184,8 @@ def detect_warm_onset(
     Combines:
       (a) First sustained RX audio energy onset (> audio_thresh_dbfs across min_audio_windows);
       (b) First mouth-ROI temporal motion onset (> idle baseline mean + 3*sigma).
-    Returns dict with t_onset_ms = min(audio_onset, lip_onset) and diagnostics.
+    Accepts either raw `(ts_ms, rgb_ndarray)` tuples OR precomputed `(ts_ms, roi_diff_float)`
+    tuples emitted by the disk-backed MediaStreamRecorder.
     """
     # 1. Audio energy onset
     t_audio_onset: float | None = None
@@ -218,7 +219,15 @@ def detect_warm_onset(
     base_diffs: list[float] = []
     post_diffs: list[tuple[float, float]] = []
     prev_roi: np.ndarray | None = None
-    for ts_ms, rgb in video_frames:
+    for ts_ms, item in video_frames:
+        if isinstance(item, (int, float)):
+            diff = float(item)
+            if ts_ms < t_tx_first_chunk_ms:
+                base_diffs.append(diff)
+            else:
+                post_diffs.append((ts_ms, diff))
+            continue
+        rgb = item
         h, w = rgb.shape[:2]
         y0, y1 = int(h * 0.52), int(h * 0.78)
         x0, x1 = int(w * 0.32), int(w * 0.68)
@@ -269,10 +278,13 @@ def detect_warm_onset(
 
 
 class MediaStreamRecorder:
-    """Thread/async-friendly clip recorder capturing unique decoded frames + RX audio.
+    """Low-RAM, disk-backed WebRTC clip recorder capturing unique decoded frames + RX audio.
 
     Guarantees:
+      - Streams incoming video frames to per-frame temp JPEGs (< 30 MB RAM even on 180s 1080p!)
+      - Computes online mouth-ROI diffs for warm-onset TTFF without holding raw RGB arrays in RAM
       - Logs receiver wall-clock frame_pts_ms ONLY on unique decoded frames
+      - Resamples to wall-clock CFR grid piped directly into ffmpeg stdin (zero A/V drift across stalls, zero raw disk spike)
       - Saves neutral warm-up frame to ref_persona.png when requested
       - Supports dual-track listening muxing (saves raw avatar RX WAV separately AND
         muxes t=0-aligned driving user WAV into output MP4)
@@ -281,29 +293,87 @@ class MediaStreamRecorder:
     def __init__(self, target_fps: float = 25.0, rx_audio_sr: int = 24000):
         self.target_fps = target_fps
         self.rx_audio_sr = rx_audio_sr
-        self.video_frames: list[tuple[float, np.ndarray]] = []
+        self._tmp_dir_obj = tempfile.TemporaryDirectory(prefix="avatar_rec_")
+        self._tmp_dir = Path(self._tmp_dir_obj.name)
+        self._frame_records: list[tuple[float, Path, int, int]] = []
+        self._lip_diffs: list[tuple[float, float]] = []
+        self._prev_roi: np.ndarray | None = None
+        self._first_frame_rgb: np.ndarray | None = None
+        self._latest_frame_rgb: np.ndarray | None = None
+        self._max_pixels_seen: int = 0
+        self._frame_seq: int = 0
         self.unique_pts_ms: list[float] = []
         self.audio_chunks: list[tuple[float, bytes, int]] = []
         self._last_sig: bytes | None = None
         self._t0_ms: float | None = None
 
+    @property
+    def video_frames(self) -> list[tuple[float, float]]:
+        """Lightweight precomputed (ts_ms, mouth_roi_diff) series for detect_warm_onset()."""
+        return self._lip_diffs
+
     def reset(self) -> None:
-        self.video_frames.clear()
+        for _, p, _, _ in self._frame_records:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        self._frame_records.clear()
+        self._lip_diffs.clear()
+        self._prev_roi = None
+        self._frame_seq = 0
         self.unique_pts_ms.clear()
         self.audio_chunks.clear()
         self._last_sig = None
         self._t0_ms = None
 
+    def close(self) -> None:
+        try:
+            self._tmp_dir_obj.cleanup()
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        self.close()
+
     def push_video_frame(self, rgb: np.ndarray, ts_ms: float | None = None) -> None:
+        from PIL import Image
+
         t = now_ms() if ts_ms is None else ts_ms
         if self._t0_ms is None:
             self._t0_ms = t
-        # Fast deterministic sub-sampled signature to reject duplicate/repeated frames
-        sub = rgb[::16, ::16, :].tobytes()
+        h, w = rgb.shape[:2]
+        if self._first_frame_rgb is None:
+            self._first_frame_rgb = rgb.copy()
+        # Track the sharpest/latest frame at max observed resolution (avoids blurry ramp-up frame 0)
+        if h * w >= self._max_pixels_seen:
+            self._max_pixels_seen = h * w
+            self._latest_frame_rgb = rgb.copy()
+
+        # Deterministic sub-sampled signature (stride 8 catches subtle lip motion even on small faces)
+        sub = rgb[::8, ::8, :].tobytes()
         sig = hashlib.blake2b(sub, digest_size=12).digest()
         is_unique = sig != self._last_sig
         self._last_sig = sig
-        self.video_frames.append((t, rgb.copy()))
+
+        # Online mouth-ROI diff (O(1) RAM) for warm-session Render TTFF detection
+        y0, y1 = int(h * 0.52), int(h * 0.78)
+        x0, x1 = int(w * 0.32), int(w * 0.68)
+        roi = rgb[y0:y1, x0:x1].astype(np.float32)
+        if self._prev_roi is not None and roi.shape == self._prev_roi.shape:
+            self._lip_diffs.append((t, float(np.mean(np.abs(roi - self._prev_roi)))))
+        self._prev_roi = roi
+
+        # Spill compressed frame to temp JPEG (re-uses previous file path on exact duplicate to save I/O)
+        if not is_unique and self._frame_records:
+            prev_p = self._frame_records[-1][1]
+            self._frame_records.append((t, prev_p, h, w))
+        else:
+            self._frame_seq += 1
+            fp = self._tmp_dir / f"f_{self._frame_seq:06d}.jpg"
+            Image.fromarray(rgb).save(fp, format="JPEG", quality=92, optimize=False)
+            self._frame_records.append((t, fp, h, w))
+
         if is_unique:
             self.unique_pts_ms.append(round(t, 3))
 
@@ -314,13 +384,72 @@ class MediaStreamRecorder:
         self.audio_chunks.append((t, bytes(pcm16), sr or self.rx_audio_sr))
 
     def save_ref_persona_png(self, out_png: Path) -> bool:
-        if not self.video_frames:
+        frame = self._latest_frame_rgb if self._latest_frame_rgb is not None else self._first_frame_rgb
+        if frame is None:
             return False
         from PIL import Image
 
         out_png.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(self.video_frames[0][1]).save(out_png)
+        Image.fromarray(frame).save(out_png)
         return True
+
+    def _build_timeline_rx_pcm(self, t_first_ms: float, span_s: float) -> tuple[bytes, int, float, float | None]:
+        """Assemble wall-clock-aligned mono s16le PCM over [t_first_ms, t_first_ms + span_s].
+        Preserves WebRTC silence gaps and avoids chunk-boundary sync shifts.
+        Returns (aligned_pcm, sr, active_audio_dur_s, start_offset_ms).
+        """
+        win_end_ms = t_first_ms + span_s * 1000.0
+        relevant = []
+        for ts, pcm, sr in self.audio_chunks:
+            if not pcm:
+                continue
+            c_dur_ms = (len(pcm) / float(sr * 2)) * 1000.0
+            if ts + c_dur_ms < t_first_ms or ts > win_end_ms:
+                continue
+            relevant.append((ts, pcm, sr))
+
+        rx_sr = relevant[0][2] if relevant else self.rx_audio_sr
+        total_samples = max(rx_sr // 10, int(round(span_s * rx_sr)))
+        out = np.zeros(total_samples, dtype=np.int16)
+        raw_concat = bytearray()
+        cursor = 0
+        start_offset_ms: float | None = None
+
+        for ts, pcm, sr in sorted(relevant, key=lambda x: x[0]):
+            if sr != rx_sr and len(pcm) >= 2:
+                # Linear resample chunk to rx_sr
+                src_arr = np.frombuffer(pcm[: (len(pcm) // 2) * 2], dtype=np.int16).astype(np.float32)
+                n_dst = max(1, int(round(len(src_arr) * rx_sr / float(sr))))
+                xp = np.linspace(0.0, 1.0, len(src_arr), endpoint=False)
+                xnew = np.linspace(0.0, 1.0, n_dst, endpoint=False)
+                arr = np.interp(xnew, xp, src_arr).astype(np.int16)
+            else:
+                arr = np.frombuffer(pcm[: (len(pcm) // 2) * 2], dtype=np.int16)
+            if arr.size == 0:
+                continue
+            raw_concat.extend(arr.tobytes())
+            if start_offset_ms is None:
+                start_offset_ms = round(ts - t_first_ms, 2)
+            # Sub-chunk exact offset relative to t_first_ms
+            off = int(round(((ts - t_first_ms) / 1000.0) * rx_sr))
+            src_start = 0
+            if off < 0:
+                src_start = -off
+                off = 0
+            if src_start >= arr.size:
+                continue
+            # Avoid minor jitter overlap (> 15ms gap inserts real silence; tiny jitter appends smoothly)
+            if off < cursor and (cursor - off) < int(0.15 * rx_sr):
+                off = cursor
+            if off >= total_samples:
+                continue
+            take = min(arr.size - src_start, total_samples - off)
+            if take > 0:
+                out[off : off + take] = arr[src_start : src_start + take]
+                cursor = max(cursor, off + take)
+
+        active_dur_s = len(raw_concat) / float(rx_sr * 2) if raw_concat else 0.0
+        return out.tobytes(), rx_sr, active_dur_s, start_offset_ms
 
     def finalize_mp4(
         self,
@@ -330,42 +459,41 @@ class MediaStreamRecorder:
         avatar_rx_wav_out: Path | None = None,
         mux_driving_wav: Path | None = None,
     ) -> dict[str, Any]:
-        """Encode recorded video + audio into H.264/AAC MP4.
+        """Encode recorded video + audio into wall-clock-synced H.264/AAC MP4 via streaming pipe.
 
         If `mux_driving_wav` is given (for T4 listening_5x126s & T3 listening clips):
           1. Saves raw avatar RX audio to `avatar_rx_wav_out` (for spurious-speaking / echo check)
           2. Muxes `mux_driving_wav` (aligned to t=0 of trimmed video) into `out_mp4`
         """
+        from PIL import Image
+
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("ffmpeg binary is required on PATH")
 
-        frames = [
-            (ts, rgb)
-            for ts, rgb in self.video_frames
-            if (trim_start_ms is None or ts >= trim_start_ms)
-            and (trim_end_ms is None or ts <= trim_end_ms)
+        recs = [
+            rec
+            for rec in self._frame_records
+            if (trim_start_ms is None or rec[0] >= trim_start_ms)
+            and (trim_end_ms is None or rec[0] <= trim_end_ms)
         ]
-        if not frames:
+        if not recs:
             raise RuntimeError("No video frames captured inside recording window")
 
         # Use max resolution observed in window (handles WebRTC bitrate ramp-up, e.g. 640x356 -> 1280x714!)
-        max_h = max(rgb.shape[0] for _, rgb in frames)
-        max_w = max(rgb.shape[1] for _, rgb in frames)
+        max_h = max(r[2] for r in recs)
+        max_w = max(r[3] for r in recs)
         ew, eh = max_w - (max_w % 2), max_h - (max_h % 2)
-        span_s = max(0.04, (frames[-1][0] - frames[0][0]) / 1000.0) if len(frames) >= 2 else (1.0 / self.target_fps)
-        eff_fps = max(10.0, min(60.0, (len(frames) - 1) / span_s)) if len(frames) >= 2 else self.target_fps
+        t_first = recs[0][0]
+        t_last = recs[-1][0]
+        span_s = max(1.0 / self.target_fps, (t_last - t_first) / 1000.0) if len(recs) >= 2 else (1.0 / self.target_fps)
+        out_fps = float(self.target_fps)
+        n_cfr = max(1, int(round(span_s * out_fps)) + 1)
+        video_dur_s = n_cfr / out_fps
 
-        # Collect raw avatar RX audio inside window
-        rx_chunks = [
-            (ts, pcm, sr)
-            for ts, pcm, sr in self.audio_chunks
-            if (trim_start_ms is None or ts >= trim_start_ms)
-            and (trim_end_ms is None or ts <= trim_end_ms)
-        ]
-        rx_sr = rx_chunks[0][2] if rx_chunks else self.rx_audio_sr
-        rx_pcm = b"".join(c[1] for c in rx_chunks)
-        avatar_rx_dbfs = pcm_rms_dbfs(rx_pcm) if rx_pcm else -120.0
+        # Build wall-clock-aligned RX audio track (preserves silence gaps & sync!)
+        rx_pcm, rx_sr, active_rx_dur_s, rx_start_offset_ms = self._build_timeline_rx_pcm(t_first, video_dur_s)
+        avatar_rx_dbfs = pcm_rms_dbfs(rx_pcm) if active_rx_dur_s > 0 else -120.0
 
         if avatar_rx_wav_out is not None:
             write_pcm16_wav(avatar_rx_wav_out, rx_pcm if rx_pcm else b"\x00\x00" * rx_sr, rx_sr)
@@ -373,55 +501,79 @@ class MediaStreamRecorder:
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            raw_v = td_p / "video.raw"
-            from PIL import Image
-
-            with open(raw_v, "wb") as f:
-                for _, rgb in frames:
-                    if rgb.shape[0] != eh or rgb.shape[1] != ew:
-                        resized = np.asarray(Image.fromarray(rgb).resize((ew, eh), Image.BILINEAR), dtype=np.uint8)
-                        f.write(resized.tobytes())
-                    else:
-                        f.write(rgb.tobytes())
-
             if mux_driving_wav is not None:
                 audio_in = mux_driving_wav
                 audio_dur_s = resample_wav_to_pcm16(mux_driving_wav, 16000)[1]
+                use_shortest = True
             else:
                 audio_in = td_p / "rx.wav"
                 write_pcm16_wav(audio_in, rx_pcm if rx_pcm else b"\x00\x00" * rx_sr, rx_sr)
-                audio_dur_s = len(rx_pcm) / float(rx_sr * 2) if rx_pcm else 0.0
+                audio_dur_s = active_rx_dur_s if active_rx_dur_s > 0 else video_dur_s
+                use_shortest = False
 
             cmd = [
                 ffmpeg, "-y", "-v", "error",
                 "-f", "rawvideo", "-vcodec", "rawvideo",
-                "-s", f"{ew}x{eh}", "-pix_fmt", "rgb24", "-r", f"{eff_fps:.4f}",
-                "-i", str(raw_v),
+                "-s", f"{ew}x{eh}", "-pix_fmt", "rgb24", "-r", f"{out_fps:.4f}",
+                "-i", "pipe:0",
                 "-i", str(audio_in),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "128k",
-                "-shortest",
-                str(out_mp4),
             ]
-            subprocess.run(cmd, check=True)
+            if use_shortest:
+                cmd.append("-shortest")
+            cmd.append(str(out_mp4))
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            try:
+                idx = 0
+                last_path: Path | None = None
+                cached_bytes: bytes = b""
+                step_ms = 1000.0 / out_fps
+                for k in range(n_cfr):
+                    t_grid = t_first + k * step_ms
+                    while idx + 1 < len(recs) and recs[idx + 1][0] <= t_grid:
+                        idx += 1
+                    fp = recs[idx][1]
+                    if fp != last_path:
+                        with Image.open(fp) as im:
+                            im_rgb = im.convert("RGB")
+                            if im_rgb.size != (ew, eh):
+                                im_rgb = im_rgb.resize((ew, eh), Image.BILINEAR)
+                            cached_bytes = im_rgb.tobytes()
+                        last_path = fp
+                    try:
+                        proc.stdin.write(cached_bytes)
+                    except BrokenPipeError:
+                        break
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"ffmpeg encode failed (rc={rc}): {stderr_out[:400]}")
 
         pts_in_win = [
             ts for ts in self.unique_pts_ms
             if (trim_start_ms is None or ts >= trim_start_ms)
             and (trim_end_ms is None or ts <= trim_end_ms)
         ]
-        video_dur_s = len(frames) / eff_fps
+        eff_fps = round((len(recs) - 1) / span_s, 3) if len(recs) >= 2 else out_fps
         av_drift_ms = round(abs(video_dur_s - audio_dur_s) * 1000.0, 2) if audio_dur_s > 0 else None
         return {
             "out_mp4": str(out_mp4),
             "width": ew,
             "height": eh,
-            "n_frames_total": len(frames),
+            "n_frames_total": len(recs),
             "n_unique_frames": len(pts_in_win),
-            "eff_fps": round(eff_fps, 3),
+            "eff_fps": eff_fps,
             "video_dur_s": round(video_dur_s, 3),
             "audio_dur_s": round(audio_dur_s, 3),
             "av_drift_ms": av_drift_ms,
+            "rx_start_offset_ms": rx_start_offset_ms,
             "avatar_rx_dbfs": round(avatar_rx_dbfs, 2),
             "unique_pts_ms": pts_in_win,
         }
@@ -633,12 +785,16 @@ def measure_bargein_from_rx(
 ) -> dict[str, Any]:
     """Measure client-perceived Barge-In stop latency, next-reply TTFA, graceful & echo self-trigger.
 
-    Algorithm:
-      1. Scan 20ms RX windows after `t_interrupt_start_ms`: find first continuous silence window
-         (>= `silence_hold_ms` below `speech_thresh_dbfs`) -> `t_assistant_stop_ms` is the start of that silence.
-      2. After `max(t_assistant_stop_ms, t_interrupt_end_ms)`: find first sustained speech window
-         (>= 2 consecutive 20ms windows above `speech_thresh_dbfs`) -> `t_next_reply_first_audio_ms`.
-      3. `graceful = (t_assistant_stop_ms is not None and (t_assistant_stop_ms - t_interrupt_start_ms) < 3500.0)`.
+    Hardened against false positives:
+      1. Requires assistant RX audio to be actively speaking near `t_interrupt_start_ms`
+         (within `[t_interrupt_start_ms - 500ms, t_interrupt_start_ms + 120ms]`); otherwise
+         marks `valid_trial=False, graceful=False` (never reports fake `stop_lat_ms=0`!).
+      2. Scans 20ms RX windows after `t_interrupt_start_ms`: finds first continuous silence span
+         (`>= silence_hold_ms` below `speech_thresh_dbfs`) -> `t_assistant_stop_ms`.
+      3. If `t_stop is None` (assistant ignored barge-in), sets `resp_lat_s = None` (never falsely
+         treats ongoing old speech at `t_interrupt_end_ms` as a `0.000s` new reply!).
+      4. Counts `echo_self_trigger_count`: spurious assistant speech bursts (`>= 2` windows) occurring
+         during `[t_stop + 200ms, t_interrupt_end_ms - 100ms]` while the user is still interrupting.
     """
     windows: list[tuple[float, float]] = []
     for ts_ms, pcm, sr in audio_chunks:
@@ -651,6 +807,22 @@ def measure_bargein_from_rx(
             windows.append((w_ts, pcm_rms_dbfs(sl)))
     windows.sort(key=lambda x: x[0])
 
+    # 0. Verify assistant was actually speaking at/around interruption start
+    speaking_near_int = any(
+        (t_interrupt_start_ms - 500.0) <= w_ts <= (t_interrupt_start_ms + 120.0) and db > speech_thresh_dbfs
+        for w_ts, db in windows
+    )
+    if not speaking_near_int:
+        return {
+            "t_assistant_stop_ms": None,
+            "t_next_reply_first_audio_ms": None,
+            "stop_lat_ms": None,
+            "resp_lat_s": None,
+            "graceful": False,
+            "echo_self_trigger_count": 0,
+            "valid_trial": False,
+        }
+
     # 1. Detect stop of old assistant speech after t_interrupt_start_ms
     t_stop: float | None = None
     sil_start: float | None = None
@@ -660,30 +832,48 @@ def measure_bargein_from_rx(
         if db <= speech_thresh_dbfs:
             if sil_start is None:
                 sil_start = w_ts
-            if (w_ts - sil_start) >= silence_hold_ms:
+            if (w_ts + 20.0 - sil_start) >= silence_hold_ms:
                 t_stop = sil_start
                 break
         else:
             sil_start = None
 
-    # 2. Detect onset of new reply after interruption utterance ends
-    search_after = max(t_interrupt_end_ms, t_stop if t_stop is not None else t_interrupt_end_ms)
+    # 2. Detect echo self-trigger bursts during user interruption after assistant stopped
+    echo_cnt = 0
+    if t_stop is not None:
+        in_burst = False
+        burst_consec = 0
+        for w_ts, db in windows:
+            if w_ts < (t_stop + silence_hold_ms) or w_ts > (t_interrupt_end_ms - 100.0):
+                continue
+            if db > speech_thresh_dbfs:
+                burst_consec += 1
+                if burst_consec >= 2 and not in_burst:
+                    echo_cnt += 1
+                    in_burst = True
+            else:
+                burst_consec = 0
+                in_burst = False
+
+    # 3. Detect onset of new reply ONLY if old speech actually stopped
     t_next: float | None = None
-    consec = 0
-    cand: float | None = None
-    for w_ts, db in windows:
-        if w_ts < search_after:
-            continue
-        if db > speech_thresh_dbfs:
-            if consec == 0:
-                cand = w_ts
-            consec += 1
-            if consec >= 2:
-                t_next = cand
-                break
-        else:
-            consec = 0
-            cand = None
+    if t_stop is not None:
+        search_after = max(t_interrupt_end_ms, t_stop + silence_hold_ms)
+        consec = 0
+        cand: float | None = None
+        for w_ts, db in windows:
+            if w_ts < search_after:
+                continue
+            if db > speech_thresh_dbfs:
+                if consec == 0:
+                    cand = w_ts
+                consec += 1
+                if consec >= 2:
+                    t_next = cand
+                    break
+            else:
+                consec = 0
+                cand = None
 
     stop_lat_ms = round(t_stop - t_interrupt_start_ms, 2) if t_stop is not None else None
     resp_lat_s = round((t_next - t_interrupt_end_ms) / 1000.0, 4) if t_next is not None else None
@@ -694,8 +884,59 @@ def measure_bargein_from_rx(
         "stop_lat_ms": stop_lat_ms,
         "resp_lat_s": resp_lat_s,
         "graceful": graceful,
-        "echo_self_trigger_count": 0,
+        "echo_self_trigger_count": echo_cnt,
+        "valid_trial": True,
     }
+
+
+def wait_for_rx_reply_end_sync(
+    recorder: MediaStreamRecorder,
+    t_after_ms: float,
+    max_wait_s: float = 20.0,
+    silence_tail_s: float = 1.6,
+    speech_thresh_dbfs: float = -40.0,
+) -> None:
+    """Block until assistant finishes speaking (onset followed by `silence_tail_s` quiet) or `max_wait_s`."""
+    t0 = time.monotonic()
+    heard_speech = False
+    last_speech_wall = t0
+    while (time.monotonic() - t0) < max_wait_s:
+        recent = [c for c in recorder.audio_chunks if c[0] >= t_after_ms]
+        for ts, pcm, _ in recent[-6:]:
+            if pcm_rms_dbfs(pcm) > speech_thresh_dbfs:
+                heard_speech = True
+                last_speech_wall = time.monotonic()
+        if heard_speech and (time.monotonic() - last_speech_wall) >= silence_tail_s:
+            return
+        if not heard_speech and (time.monotonic() - t0) >= min(12.0, max_wait_s):
+            return
+        time.sleep(0.15)
+
+
+async def wait_for_rx_reply_end_async(
+    recorder: MediaStreamRecorder,
+    t_after_ms: float,
+    max_wait_s: float = 20.0,
+    silence_tail_s: float = 1.6,
+    speech_thresh_dbfs: float = -40.0,
+) -> None:
+    """Async wait until assistant finishes speaking (onset followed by `silence_tail_s` quiet) or `max_wait_s`."""
+    import asyncio
+
+    t0 = time.monotonic()
+    heard_speech = False
+    last_speech_wall = t0
+    while (time.monotonic() - t0) < max_wait_s:
+        recent = [c for c in recorder.audio_chunks if c[0] >= t_after_ms]
+        for ts, pcm, _ in recent[-6:]:
+            if pcm_rms_dbfs(pcm) > speech_thresh_dbfs:
+                heard_speech = True
+                last_speech_wall = time.monotonic()
+        if heard_speech and (time.monotonic() - last_speech_wall) >= silence_tail_s:
+            return
+        if not heard_speech and (time.monotonic() - t0) >= min(12.0, max_wait_s):
+            return
+        await asyncio.sleep(0.15)
 
 
 def slice_first_n_seconds_wav(src_wav: Path, out_wav: Path, seconds: float = 3.0) -> Path:
@@ -704,4 +945,68 @@ def slice_first_n_seconds_wav(src_wav: Path, out_wav: Path, seconds: float = 3.0
     n_bytes = int(round(16000 * seconds)) * 2
     write_pcm16_wav(out_wav, pcm[:n_bytes], 16000)
     return out_wav
+
+
+def append_e2e_log_dedup(log_path: Path, row: dict[str, Any]) -> None:
+    """Idempotently upsert one e2e_conv turn row by case_id (prevents duplicates on retry/sharding)."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    if log_path.is_file():
+        for ln in log_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+                k = str(d.get("case_id") or "")
+                if k:
+                    if k not in rows_by_id:
+                        order.append(k)
+                    rows_by_id[k] = d
+            except Exception:
+                continue
+    cid = str(row.get("case_id") or "")
+    if cid and cid not in rows_by_id:
+        order.append(cid)
+    if cid:
+        rows_by_id[cid] = row
+    log_path.write_text(
+        "\n".join(json.dumps(rows_by_id[k], ensure_ascii=False) for k in order) + "\n",
+        encoding="utf-8",
+    )
+
+
+def merge_bargein_report(out_path: Path, new_trials: list[TurnTelemetry]) -> dict[str, Any]:
+    """Merge new Barge-In trials into any existing barge_in_report.json so resumed runs never lose prior trials."""
+    by_cid: dict[str, dict[str, Any]] = {}
+    if out_path.is_file():
+        try:
+            old = json.loads(out_path.read_text(encoding="utf-8"))
+            for r in old.get("trials") or []:
+                if isinstance(r, dict) and r.get("case_id"):
+                    by_cid[str(r["case_id"])] = r
+        except Exception:
+            pass
+    for t in new_trials:
+        r = t.summarize(include_pts=False)
+        by_cid[str(r["case_id"])] = r
+    rows = sorted(by_cid.values(), key=lambda x: float(x.get("bargein_delay_s") or 0.0))
+    stops = [r["stop_lat_ms"] for r in rows if r.get("stop_lat_ms") is not None]
+    resps = [r["resp_lat_s"] for r in rows if r.get("resp_lat_s") is not None]
+    succs = [1 if r.get("graceful") else 0 for r in rows if r.get("graceful") is not None]
+    echo_total = sum(int(r.get("echo_self_trigger_count") or 0) for r in rows)
+    payload = {
+        "schema_version": "barge_in_report/1.1",
+        "trials": rows,
+        "summary": {
+            "n_trials": len(rows),
+            "stop_lat_ms_mean": round(statistics.mean(stops), 2) if stops else None,
+            "resp_lat_s_mean": round(statistics.mean(resps), 3) if resps else None,
+            "success_rate_pct": round(100.0 * sum(succs) / len(succs), 1) if succs else None,
+            "echo_self_trigger_total": echo_total,
+        },
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return payload
 

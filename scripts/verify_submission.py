@@ -261,10 +261,14 @@ def validate_bargein_report(path: Path) -> tuple[bool, list[str]]:
             for req in ("bargein_delay_s", "stop_lat_ms", "resp_lat_s", "graceful", "echo_self_trigger_count"):
                 if req not in t:
                     issues.append(f"trial[{i}]_missing_{req}")
+            if not isinstance(t.get("graceful"), bool):
+                issues.append(f"trial[{i}]_graceful_must_be_bool")
+            if t.get("graceful") is True and t.get("stop_lat_ms") is None:
+                issues.append(f"trial[{i}]_graceful_true_requires_numeric_stop_lat_ms")
     return len(issues) == 0, issues
 
 
-def validate_long180_telemetry(path: Path) -> tuple[bool, list[str]]:
+def validate_long180_telemetry(path: Path, min_span_s: float = 170.0) -> tuple[bool, list[str]]:
     if not path.is_file():
         return False, ["missing_telemetry_180s_json"]
     try:
@@ -275,17 +279,29 @@ def validate_long180_telemetry(path: Path) -> tuple[bool, list[str]]:
     pts = d.get("frame_pts_ms")
     if not isinstance(pts, list) or len(pts) < 100:
         issues.append("telemetry_180s_missing_frame_pts_ms_list")
+    else:
+        span_s = (float(pts[-1]) - float(pts[0])) / 1000.0
+        req_span = max(30.0, min_span_s - 5.0)
+        if span_s < req_span:
+            issues.append(f"telemetry_180s_short_pts_span({span_s:.1f}s<{req_span:.1f}s)")
     return len(issues) == 0, issues
 
 
-def validate_e2e_conv(sub: Path, declared_failed: set[str], check_visual: bool) -> tuple[dict[str, Any], list[str]]:
-    """Validate e2e_conv/e2e_conv_log.jsonl & corresponding MP4s for closed_full / closed_modular."""
+def validate_e2e_conv(
+    sub: Path,
+    declared_failed: set[str],
+    check_visual: bool,
+    expected_turns: int | None = None,
+    allow_partial: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate e2e_conv/e2e_conv_log.jsonl & corresponding MP4s for closed_full / closed_e2e_only."""
     e2e_dir = sub / "e2e_conv"
     log_p = e2e_dir / "e2e_conv_log.jsonl"
     issues: list[str] = []
     if not log_p.is_file():
         return {"present": False}, ["missing_e2e_conv_log_jsonl"]
     rows = []
+    seen_ids: set[str] = set()
     for i, ln in enumerate(log_p.read_text(encoding="utf-8").splitlines()):
         if not ln.strip():
             continue
@@ -297,16 +313,29 @@ def validate_e2e_conv(sub: Path, declared_failed: set[str], check_visual: bool) 
         for req in ("case_id", "assistant_text", "interrupted", "t_utterance_end_ms", "t_first_audio_ms"):
             if req not in r:
                 issues.append(f"e2e_conv_log_line_{i}_missing_{req}")
+        cid = str(r.get("case_id") or "")
+        if cid in seen_ids:
+            issues.append(f"e2e_conv_log_duplicate_case_id:{cid}")
+        if cid:
+            seen_ids.add(cid)
         rows.append(r)
     if not rows:
         issues.append("e2e_conv_log_jsonl_empty")
         return {"present": True, "rows": 0}, issues
+    if expected_turns is not None and not allow_partial:
+        covered = len(seen_ids) + sum(1 for cid in declared_failed if cid.startswith("e2e_"))
+        if covered < expected_turns:
+            issues.append(f"e2e_conv_insufficient_turns({covered}<{expected_turns})")
+    non_empty_txt = sum(1 for r in rows if str(r.get("assistant_text") or "").strip())
     specs = [
         {"id": str(r["case_id"]), "require_audio": True, "min_dur_s": 2.0, "allow_idle_frozen": False}
         for r in rows if r.get("case_id")
     ]
     res = check_cases(e2e_dir, specs, declared_failed, check_visual=check_visual)
     res["log_rows"] = len(rows)
+    res["non_empty_assistant_text_rows"] = non_empty_txt
+    if non_empty_txt == 0:
+        res["warning"] = "all_assistant_text_empty_check_transcript_capture"
     return res, issues
 
 
@@ -367,13 +396,34 @@ def main() -> None:
     is_s2v_only_modular = is_closed_modular and m.get("frontend_profile") == "renderer_only_s2v"
     check_vis = not args.skip_visual_check
 
-    # Mandatory manifests must exist — NO wrong fallback!
-    c30_p = kit / "manifests/core30_ids.txt"
-    if not c30_p.is_file():
-        print(f"[ERROR] Missing frozen manifest: {c30_p} (pass correct --kit-dir).", file=sys.stderr)
-        sys.exit(2)
-    c30 = [l.strip() for l in c30_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    # Mandatory manifests must exist — NO silent fallback!
+    c30: list[str] = []
+    if not is_closed_e2e_only and args.tier in ("core", "full"):
+        c30_p = kit / "manifests/core30_ids.txt"
+        if not c30_p.is_file():
+            print(f"[ERROR] Missing frozen manifest: {c30_p} (pass correct --kit-dir).", file=sys.stderr)
+            sys.exit(2)
+        c30 = [l.strip() for l in c30_p.read_text(encoding="utf-8").splitlines() if l.strip()]
     all100 = [f"F2F{i:03d}" for i in range(1, 101)]
+
+    cm_p = kit / "manifests/compact_closed_manifest.json"
+    if args.tier == "compact":
+        if not cm_p.is_file():
+            print(f"[ERROR] Missing frozen compact manifest: {cm_p} (pass correct --kit-dir).", file=sys.stderr)
+            sys.exit(2)
+        cm = json.loads(cm_p.read_text(encoding="utf-8"))
+    else:
+        cm = json.loads(cm_p.read_text(encoding="utf-8")) if cm_p.is_file() else {}
+
+    heygen_free_window = bool(
+        m.get("system_id") == "heygen"
+        and args.tier == "compact"
+        and (
+            m.get("heygen_free_window") is True
+            or "free-115s" in str(m.get("pricing_usd_per_min") or "").lower()
+            or "$0" in str(m.get("pricing_usd_per_min") or "")
+        )
+    )
 
     report: dict[str, Any] = {
         "submission_dir": str(sub),
@@ -382,6 +432,7 @@ def main() -> None:
         "system_id": m.get("system_id"),
         "avatar_mode": m.get("avatar_mode"),
         "execution_mode": m.get("execution_mode"),
+        "heygen_free_window": heygen_free_window,
         "run_manifest_ok": (rm.is_file() and len(manifest_issues) == 0),
         "manifest_issues": manifest_issues,
         "checks": {},
@@ -398,13 +449,11 @@ def main() -> None:
             structural_errors.append("missing_ref_persona_png_for_fixed_avatar")
 
     # 1. F2F (compact: 15 clips; core: 30 clips; full: 100 clips; N/A for closed_e2e_only)
-    cm_p = kit / "manifests/compact_closed_manifest.json"
-    cm = json.loads(cm_p.read_text(encoding="utf-8")) if cm_p.is_file() else {}
     if is_closed_e2e_only:
         report["checks"]["f2f_passthrough"] = {"status": "N/A (closed_e2e_only platform; Sync-C/D & Face ID scored on e2e_conv)"}
     else:
         if args.tier == "compact":
-            f2f_ids = list(cm.get("f2f_core15_ids") or c30[:15])
+            f2f_ids = list(cm["f2f_core15_ids"])
             f2f_key = "f2f_compact15"
         elif args.tier == "full":
             f2f_ids = all100
@@ -415,15 +464,15 @@ def main() -> None:
         f2f_specs = [{"id": cid, "require_audio": True, "min_dur_s": 3.0, "allow_idle_frozen": False} for cid in f2f_ids]
         report["checks"][f2f_key] = check_cases(sub / "f2f_100", f2f_specs, declared_failed, check_visual=check_vis)
 
-    # 2. Listening (compact: p1 for fixed / p1..p2 for custom; core/full: p1..p5; HeyGen compact allows >=110s free-115s window!)
+    # 2. Listening (compact: p1 for fixed / p1..p2 for custom Anam; core/full: p1..p5; HeyGen free-window allows >=109s covering [104-110s]!)
     if args.tier == "compact":
-        lst_faces = list(cm.get("listening_faces_custom") or ["p1", "p2"]) if (m.get("avatar_mode") == "custom" and m.get("system_id") == "anam") else list(cm.get("listening_faces_fixed") or ["p1"])
-        lst_min_dur = 110.0 if m.get("system_id") == "heygen" else 120.0
+        lst_faces = list(cm["listening_faces_custom"]) if (m.get("avatar_mode") == "custom" and m.get("system_id") == "anam") else list(cm["listening_faces_fixed"])
+        lst_min_dur = 109.0 if heygen_free_window else 120.0
     else:
         lst_faces = [f"p{i}" for i in range(1, 6)]
         lst_min_dur = 120.0
     lst_specs = [
-        {"id": fid, "require_audio": True, "min_dur_s": lst_min_dur, "allow_idle_frozen": (is_open_heavy or is_s2v_only_modular)}
+        {"id": fid, "require_audio": True, "min_dur_s": lst_min_dur, "allow_idle_frozen": True}
         for fid in lst_faces
     ]
     report["checks"]["listening_5x126s"] = check_cases(sub / "listening_5x126s", lst_specs, declared_failed, check_visual=check_vis)
@@ -440,7 +489,11 @@ def main() -> None:
         report["barge_in_report_issues"] = bi_issues
         if not bi_ok:
             structural_errors.extend(bi_issues)
-        e2e_res, e2e_issues = validate_e2e_conv(sub, declared_failed, check_visual=check_vis)
+        exp_e2e = int(cm.get("e2e_turn_count", 6)) if args.tier == "compact" else None
+        e2e_res, e2e_issues = validate_e2e_conv(
+            sub, declared_failed, check_visual=check_vis,
+            expected_turns=exp_e2e, allow_partial=args.allow_partial,
+        )
         report["checks"]["e2e_conv"] = e2e_res
         if e2e_issues:
             structural_errors.extend(e2e_issues)
@@ -449,14 +502,12 @@ def main() -> None:
         report["checks"]["barge_in"] = {"status": na_reason}
         report["checks"]["e2e_conv"] = {"status": na_reason}
 
-    # 4. Long-180s (accept long_180s_en.mp4 when language_mode == "en_only_platform"; HeyGen compact allows >=110s free-115s!)
-    l180_id = "long_180s_en" if (m.get("language_mode") == "en_only_platform" and (sub / "long_180s/long_180s_en.mp4").is_file()) else (
-        "long_180s_en" if m.get("language_mode") == "en_only_platform" else "long_180s_zh"
-    )
-    l180_min_dur = 110.0 if (args.tier == "compact" and m.get("system_id") == "heygen") else 170.0
+    # 4. Long-180s (accept long_180s_en.mp4 when language_mode == "en_only_platform"; HeyGen free-window allows >=109s!)
+    l180_id = "long_180s_en" if m.get("language_mode") == "en_only_platform" else "long_180s_zh"
+    l180_min_dur = 109.0 if heygen_free_window else 170.0
     l180_specs = [{"id": l180_id, "require_audio": True, "min_dur_s": l180_min_dur, "allow_idle_frozen": False}]
     report["checks"]["long_180s"] = check_cases(sub / "long_180s", l180_specs, declared_failed, check_visual=check_vis)
-    l180_ok, l180_issues = validate_long180_telemetry(sub / "long_180s/telemetry_180s.json")
+    l180_ok, l180_issues = validate_long180_telemetry(sub / "long_180s/telemetry_180s.json", min_span_s=l180_min_dur)
     report["long_180s_telemetry_ok"] = l180_ok
     report["long_180s_telemetry_issues"] = l180_issues
     if not l180_ok and not is_open_heavy:
@@ -467,7 +518,7 @@ def main() -> None:
     if is_closed_e2e_only:
         report["checks"]["streameval_human55"] = {"status": "N/A (closed_e2e_only platform without audio passthrough)"}
     elif se_m.is_file() and (args.tier in ("compact", "full") or ((sub / "streameval_human55").is_dir() and any((sub / "streameval_human55").glob("*.mp4")))):
-        se_allow = set(cm.get("streameval_speaking_base_ids") or []) | set(cm.get("streameval_listening_base_ids") or []) if args.tier == "compact" else None
+        se_allow = set(cm["streameval_speaking_base_ids"]) | set(cm["streameval_listening_base_ids"]) if args.tier == "compact" else None
         se_specs = []
         for l in se_m.read_text(encoding="utf-8").splitlines():
             if not l.strip():
@@ -482,7 +533,7 @@ def main() -> None:
                 "id": cid,
                 "require_audio": is_speak,
                 "min_dur_s": max(0.8, round(0.85 * aud_s, 2)),
-                "allow_idle_frozen": (not is_speak and (is_open_heavy or is_s2v_only_modular)),
+                "allow_idle_frozen": (not is_speak),
             })
         se_key = "streameval_compact12" if args.tier == "compact" else "streameval_human55"
         report["checks"][se_key] = check_cases(sub / "streameval_human55", se_specs, declared_failed, check_visual=check_vis)

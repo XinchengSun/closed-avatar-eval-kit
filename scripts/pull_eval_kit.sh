@@ -4,9 +4,9 @@
 # - Public HTTPS download from GitHub Releases + overlays latest scripts/manifests/audio
 # - Strictly verifies frozen manifest SHA-256 checksums (NO silent swallow!)
 # Usage:
-#   bash scripts/pull_eval_kit.sh --tier compact --dest ./eval_ws   # 闭源高精简推荐 (~130 MB)
-#   bash scripts/pull_eval_kit.sh --tier core    --dest ./eval_ws   # Core-30 核心闭环 (~19 MB)
-#   bash scripts/pull_eval_kit.sh --tier full    --dest ./eval_ws   # 全量 161 条 (~151 MB)
+#   bash scripts/pull_eval_kit.sh --tier compact --dest ./eval_ws   # 闭源高精简推荐 (~112 MB)
+#   bash scripts/pull_eval_kit.sh --tier core    --dest ./eval_ws   # Core-30 核心闭环 (~24 MB)
+#   bash scripts/pull_eval_kit.sh --tier full    --dest ./eval_ws   # 全量 161 条 (~160 MB)
 # ==============================================================================
 set -euo pipefail
 
@@ -79,6 +79,7 @@ done
 echo "[SYNC] Overlaying closed-source E2E / Barge-In / EN audio stimuli & manifests..."
 for mrel in \
   manifests/compact_closed_manifest.json \
+  manifests/SHA256SUMS_CLOSED_EXTRA.txt \
   manifests/zh_e2e_10_prompts.json \
   manifests/en_e2e_10_prompts.json \
   manifests/f2f_100_transcripts.json \
@@ -122,18 +123,21 @@ for rel in \
 done
 chmod +x "$DEST_ABS/scripts/"*.sh
 
-echo "[CHECK] Verifying frozen manifest SHA-256 checksums (strict)..."
+echo "[CHECK] Verifying ALL frozen manifest & closed-extra SHA-256 checksums (strict)..."
 (
   cd "$DEST_ABS"
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum -c manifests/SHA256SUMS.txt
+    sha256sum -c manifests/SHA256SUMS_CLOSED_EXTRA.txt
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 -c manifests/SHA256SUMS.txt
+    shasum -a 256 -c manifests/SHA256SUMS_CLOSED_EXTRA.txt
   else
     echo "[ERROR] Neither sha256sum nor shasum found to verify frozen manifests." >&2
     exit 1
   fi
+  python3 -c 'import json; d=json.load(open("manifests/compact_closed_manifest.json")); assert len(d["f2f_core15_ids"])==15; print("[OK] compact_closed_manifest.json validated (15 F2F + 12 SE + 6 E2E).")'
 )
 
 echo ""
-echo "[OK] Fair Avatar Evaluation Kit (v1.2) ready at: $DEST_ABS (tier=$TIER)"
+echo "[OK] Fair Avatar Evaluation Kit (v1.3) ready at: $DEST_ABS (tier=$TIER)"

@@ -67,6 +67,7 @@ def make_livekit_jwt(
     room_name: str,
     identity: str,
     attributes: dict[str, str] | None = None,
+    kind: str | None = None,
 ) -> str:
     from livekit import api
 
@@ -76,6 +77,8 @@ def make_livekit_jwt(
         .with_name(identity)
         .with_grants(api.VideoGrants(room_join=True, room=room_name, can_publish=True, can_subscribe=True))
     )
+    if kind:
+        tok = tok.with_kind(kind)
     if attributes:
         tok = tok.with_attributes(attributes)
     return tok.to_jwt()
@@ -132,6 +135,7 @@ async def run_s2v_session_batch(
     avatar_token = make_livekit_jwt(
         lk_key, lk_secret, room_name, AVATAR_IDENTITY,
         attributes={"lk.publish_on_behalf": local_id},
+        kind="agent",
     )
 
     room = rtc.Room()
@@ -216,22 +220,25 @@ async def run_s2v_session_batch(
                 )
             else:
                 # Push 16 kHz mono frames via LiveKit DataStreamAudioOutput -> bey-avatar-agent
+                # Smoothly paced (~5x RT) so 180s (9,000 frames / 5.76 MB) never overflows DataStream buffer!
                 frame_samples = int(SAMPLE_RATE * 0.020)  # 20ms = 320 samples
                 step = frame_samples * 2
                 t_tx_first = now_ms()
-                for off in range(0, len(pcm16), step):
+                for f_idx, off in enumerate(range(0, len(pcm16), step)):
                     sl = pcm16[off : off + step]
                     if len(sl) < step:
                         sl = sl + b"\x00" * (step - len(sl))
                     af = rtc.AudioFrame(data=sl, sample_rate=SAMPLE_RATE, num_channels=1, samples_per_channel=frame_samples)
                     await audio_out.capture_frame(af)
+                    if f_idx % 5 == 4:
+                        await asyncio.sleep(0.020)
                 audio_out.flush()
                 t_utter_end = now_ms()
                 try:
-                    await asyncio.wait_for(audio_out.wait_for_playout(), timeout=dur_s + 10.0)
+                    await asyncio.wait_for(audio_out.wait_for_playout(), timeout=dur_s + 15.0)
                 except asyncio.TimeoutError:
                     pass
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(1.2 if task_name == "long_180s" else 0.8)
                 t_end = now_ms()
 
                 onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_tx_first)
@@ -262,12 +269,14 @@ async def run_s2v_session_batch(
             t.cancel()
         await asyncio.gather(*track_tasks, return_exceptions=True)
         await room.disconnect()
+        recorder.close()
         budget.charge(time.monotonic() - t_sess_start)
 
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
-    f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)
+    f2f_cap_s = 150.0 if args.tier == "compact" else 660.0
+    f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=f2f_cap_s)
     se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "beyond",
@@ -277,9 +286,9 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "mode": args.mode,
         "tier": args.tier,
         "tasks": args.tasks,
-        "endpoint": "POST https://api.bey.dev/v1/sessions + LiveKit DataStreamAudioOutput (16kHz)",
+        "endpoint": "POST https://api.bey.dev/v1/sessions + LiveKit DataStreamAudioOutput (16kHz, kind=agent)",
         "f2f_cases": len(f2f_ids),
-        "f2f_sessions_under_15m_cap": len(f2f_sessions),
+        "f2f_sessions": len(f2f_sessions),
         "listening_cases": 0 if args.mode == "smoke" else (1 if args.tier == "compact" else 5),
         "e2e_bargein_amc": "N/A (pure S2V renderer)",
         "streameval_cases": f"{len(se_spk)} speaking + {len(se_lst)} idle listening" if se_spk else "skipped in core",
@@ -287,7 +296,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             "1 min (Free $0)"
             if args.mode == "smoke"
             else (
-                "13–15 min (1 Free account + overseas node ~$2)"
+                "12–14 min (1 Free account + overseas node ~$2; or €15 Build if 180s capped)"
                 if args.tier == "compact"
                 else ("45 min (1–2 Free accounts)" if args.tier == "core" else "55–75 min (2–3 Free accounts)")
             )
@@ -312,11 +321,8 @@ async def async_main(args: argparse.Namespace) -> None:
     if not all([bey_key, lk_url, lk_key, lk_secret]):
         raise RuntimeError("Missing env vars: BEY_API_KEY, LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET.")
 
-    init_submission_skeleton(
-        args.out_dir, "beyond", "fixed",
-        "€15/mo Build (100m)" if args.mode == "prod" else "$0 Free Smoke",
-        "cloud_api", args.tier,
-    )
+    plan_cost = "$0 Free Smoke" if args.mode == "smoke" else ("$0 Free / €15 Build (compact)" if args.tier == "compact" else "€15/mo Build (100m)")
+    init_submission_skeleton(args.out_dir, "beyond", "fixed", plan_cost, "cloud_api", args.tier)
     ledger = CheckpointLedger(args.out_dir)
     budget = BudgetGuard(max_minutes=args.max_budget_min)
     ref_png = args.out_dir / "ref_persona.png"
@@ -324,13 +330,14 @@ async def async_main(args: argparse.Namespace) -> None:
 
     sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
 
-    # T1: F2F Passthrough (4 sessions < 810s under 15-min Build cap)
+    # T1: F2F Passthrough (chunked <=150s in compact so Free 3m cap is safe!)
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
     if args.f2f_range and "-" in args.f2f_range:
         lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
         f2f_ids = f2f_ids[max(0, lo - 1):hi]
     if "t1" in sel_tasks:
-        for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)):
+        cap_s = 150.0 if args.tier == "compact" else 660.0
+        for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 22.0) for c in f2f_ids], max_session_s=cap_s)):
             print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips")
             batch = [
                 (
