@@ -281,6 +281,33 @@ async def run_lite_ws_batch(
             budget.charge(time.monotonic() - t_sess_start)
 
 
+async def ensure_default_zh_context(api_key: str) -> str | None:
+    """Create or reuse a concise Chinese context on Free/Paid plans (verified 200 OK on Free!)."""
+    headers = {"X-API-KEY": api_key, "Content-Type": "application/json", "Accept": "application/json"}
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{LIVEAVATAR_BASE}/contexts?page_size=20", headers=headers) as r0:
+                if r0.ok:
+                    rows = ((await r0.json()).get("data") or {}).get("results") or []
+                    for row in rows:
+                        if row.get("name") == "eval_zh_probe_ctx" and row.get("id"):
+                            return str(row["id"])
+            async with http.post(
+                f"{LIVEAVATAR_BASE}/contexts",
+                headers=headers,
+                json={
+                    "name": "eval_zh_probe_ctx",
+                    "prompt": "你是一位友好简洁的中文对话助手。请用自然简洁的中文直接回答用户问题，每次回复1到2句话。",
+                    "opening_text": "",
+                },
+            ) as r1:
+                if r1.ok:
+                    return str(((await r1.json()).get("data") or {}).get("id") or "") or None
+    except Exception:
+        return None
+    return None
+
+
 async def run_full_mode_session(
     api_key: str,
     avatar_id: str,
@@ -289,12 +316,15 @@ async def run_full_mode_session(
     language: str,
     ref_png: Path,
     body_coro: Any,
+    is_sandbox: bool = False,
 ) -> float:
-    """Connect HeyGen LiveAvatar FULL mode over LiveKit RTC with 45s keep_alive + mic track + transcript capture."""
+    """Connect HeyGen LiveAvatar FULL mode over LiveKit RTC with SOURCE_MICROPHONE + 45s keep_alive + transcript capture."""
     from livekit import rtc
 
+    if not context_id:
+        context_id = await ensure_default_zh_context(api_key)
     session_token, start_data = await create_and_start_session(
-        api_key, "FULL", avatar_id, is_sandbox=False, context_id=context_id, voice_id=voice_id, language=language
+        api_key, "FULL", avatar_id, is_sandbox=is_sandbox, context_id=context_id, voice_id=voice_id, language=language
     )
     session_id = start_data["session_id"]
     lk_url = start_data["livekit_url"]
@@ -349,8 +379,11 @@ async def run_full_mode_session(
     t0 = time.monotonic()
     await room.connect(lk_url, lk_token)
     mic_source = rtc.AudioSource(16000, 1)
-    mic_track = rtc.LocalAudioTrack.create_audio_track("user_mic", mic_source)
-    await room.local_participant.publish_track(mic_track)
+    mic_track = rtc.LocalAudioTrack.create_audio_track("microphone", mic_source)
+    # CRITICAL (empirically verified 2026-12-23): SOURCE_MICROPHONE is REQUIRED or LiveAvatar ignores user audio!
+    await room.local_participant.publish_track(
+        mic_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+    )
     ka_task = asyncio.create_task(_lk_keepalive())
 
     async def _stream_mic(wav_p: Path) -> tuple[float, float, float]:
@@ -443,7 +476,9 @@ async def async_main(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Cannot reach {LIVEAVATAR_HOST} directly!")
 
     api_key = os.environ.get("LIVEAVATAR_API_KEY")
-    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID") or (SANDBOX_WAYNE_AVATAR_ID if args.mode == "sandbox" else None)
+    avatar_id = os.environ.get("LIVEAVATAR_AVATAR_ID") or (
+        SANDBOX_WAYNE_AVATAR_ID if args.mode in ("sandbox", "sandbox-free-all") else None
+    )
     if not api_key or not avatar_id:
         raise RuntimeError("Missing env vars: LIVEAVATAR_API_KEY, LIVEAVATAR_AVATAR_ID.")
 
@@ -452,36 +487,85 @@ async def async_main(args: argparse.Namespace) -> None:
         return
 
     init_submission_skeleton(
-        args.out_dir, "heygen", args.avatar_mode,
+        args.out_dir, "heygen", "fixed" if args.mode == "sandbox-free-all" else args.avatar_mode,
         "$99/mo Essential (1,100 cr)" if args.mode == "prod" else "$0 Sandbox/Smoke",
         "cloud_api", args.tier,
     )
     ledger = CheckpointLedger(args.out_dir)
     budget = BudgetGuard(max_minutes=args.max_budget_min)
     ref_png = args.out_dir / "ref_persona.png"
-    is_sb = args.mode == "sandbox"
+    is_sb = args.mode in ("sandbox", "sandbox-free-all")
+    sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
 
     f2f_ids = ["F2F001"] if args.mode in ("sandbox", "smoke") else load_f2f_ids(args.kit_dir, args.tier)
-    for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=1110.0)):
-        print(f"[T1] LITE Session {s_idx + 1}: {len(batch_ids)} clips (sandbox={is_sb})")
-        batch = [
-            (cid, args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav", args.out_dir / f"f2f_100/{cid}.mp4", args.out_dir / f"f2f_100/telemetry/{cid}.json")
-            for cid in batch_ids
-        ]
-        await run_lite_ws_batch(api_key, avatar_id, is_sb, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
+    if args.f2f_range and "-" in args.f2f_range:
+        lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
+        f2f_ids = f2f_ids[max(0, lo - 1):hi]
+    if "t1" in sel_tasks:
+        # In 0-credit Sandbox mode, pack <= 48s/session so every session stays strictly under 60s cap!
+        if is_sb and args.mode == "sandbox-free-all":
+            mf = json.loads((args.kit_dir / "manifests/f2f_100_case_manifest.json").read_text(encoding="utf-8"))
+            dur_map = {c["case_id"]: float(c.get("duration_s", 22.0)) for c in (mf.get("cases") or mf) if isinstance(c, dict) and "case_id" in c}
+            f2f_batches = chunk_cases_by_duration([(c, dur_map.get(c, 22.0)) for c in f2f_ids], max_session_s=48.0, pad_per_case_s=1.5)
+        else:
+            f2f_batches = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=1110.0)
+        for s_idx, batch_ids in enumerate(f2f_batches):
+            print(f"[T1] LITE Session {s_idx + 1}/{len(f2f_batches)}: {len(batch_ids)} clips (sandbox={is_sb})", flush=True)
+            batch = [
+                (cid, args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav", args.out_dir / f"f2f_100/{cid}.mp4", args.out_dir / f"f2f_100/telemetry/{cid}.json")
+                for cid in batch_ids
+            ]
+            await run_lite_ws_batch(api_key, avatar_id, is_sb, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
+            if is_sb:
+                await asyncio.sleep(1.5)
 
     if args.mode in ("sandbox", "smoke"):
         print(f"[{args.mode.upper()} PASS] HeyGen LITE verified! Total est billed: {ledger.total_billed_min()} min.")
         return
 
-    # T2: E2E Conversation (FULL mode — 2 cr/m)
+    # T2: E2E Conversation (FULL mode — 0 cr in sandbox-free-all [1 prompt/session < 60s], 2 cr/m in prod)
     ctx_e2e = os.environ.get("LIVEAVATAR_CONTEXT_ID")
     ctx_listen = os.environ.get("LIVEAVATAR_LISTEN_CONTEXT_ID", ctx_e2e)
     voice_id = os.environ.get("LIVEAVATAR_VOICE_ID")
     prompts = load_e2e_prompts(args.kit_dir, "zh")
     log_path = args.out_dir / "e2e_conv/e2e_conv_log.jsonl"
 
-    async def _e2e_body(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str]) -> None:
+    if "t2" in sel_tasks and args.mode == "sandbox-free-all":
+        for p in prompts:
+            cid = p["case_id"]
+            out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
+            out_tel = args.out_dir / f"e2e_conv/telemetry/{cid}.json"
+            if ledger.is_done(f"e2e:{cid}", out_mp4):
+                continue
+            async def _one_e2e(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str], _p: dict = p, _mp4: Path = out_mp4, _tel: Path = out_tel, _cid: str = cid) -> None:
+                await asyncio.sleep(1.0)
+                recorder.reset()
+                prev_n = len(transcripts)
+                t_tx, t_utter_end, dur_s = await stream_mic(args.kit_dir / _p["audio_relpath"])
+                await asyncio.sleep(12.0)
+                t_end = now_ms()
+                onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_utter_end)
+                enc = recorder.finalize_mp4(_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
+                reply_txt = " ".join(transcripts[prev_n:]).strip()
+                tel = TurnTelemetry(
+                    case_id=_cid, task="e2e_conv", system_id="heygen",
+                    t_request_sent_ms=t_tx, t_utterance_end_ms=t_utter_end,
+                    t_first_audio_ms=onset["t_rx_audio_onset_ms"], t_first_video_ms=onset["t_lip_onset_ms"],
+                    chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
+                )
+                _tel.parent.mkdir(parents=True, exist_ok=True)
+                _tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(json.dumps({
+                        "case_id": _cid, "prompt_text": _p["text"], "assistant_text": reply_txt,
+                        "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
+                        "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
+                    }, ensure_ascii=False) + "\n")
+                ledger.mark_done(f"e2e:{_cid}", _mp4, billed_est_s=0.0)
+            await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _one_e2e, is_sandbox=True)
+            await asyncio.sleep(1.5)
+    elif "t2" in sel_tasks:
+      async def _e2e_body(recorder: MediaStreamRecorder, stream_mic: Any, transcripts: list[str]) -> None:
         for p in prompts:
             cid = p["case_id"]
             out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
@@ -512,12 +596,29 @@ async def async_main(args: argparse.Namespace) -> None:
                 }, ensure_ascii=False) + "\n")
             ledger.mark_done(f"e2e:{cid}", out_mp4, billed_est_s=(dur_s + 10.0) * 2.0)
 
-    el_e2e = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _e2e_body)
-    budget.charge(el_e2e * 2.0)
+      el_e2e = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _e2e_body)
+      budget.charge(el_e2e * 2.0)
+
+    if args.mode == "sandbox-free-all":
+        if "t3" in sel_tasks and args.tier == "full":
+            speaking, _ = load_streameval_cases(args.kit_dir)
+            spk_ids = [r["case_id"] for r in speaking]
+            spk_map = {r["case_id"]: r for r in speaking}
+            for s_idx, b_ids in enumerate(chunk_cases_by_duration([(c, 10.0) for c in spk_ids], max_session_s=45.0, pad_per_case_s=1.0)):
+                print(f"[T3-SPK] Sandbox LITE Session {s_idx + 1}: {len(b_ids)} clips", flush=True)
+                spk_batch = [
+                    (spk_map[c]["case_id"].replace(".", "_"), args.kit_dir / spk_map[c]["audio_relpaths"][0], args.out_dir / f"streameval_human55/{spk_map[c]['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{spk_map[c]['case_id'].replace('.', '_')}.json")
+                    for c in b_ids
+                ]
+                await run_lite_ws_batch(api_key, avatar_id, True, spk_batch, "streameval", ref_png, net["wan_rtt_ms"], budget, ledger)
+                await asyncio.sleep(1.5)
+        print(f"[DONE] HeyGen sandbox-free-all finished ($0 / 0.0 credits!).")
+        return
 
     # T4: Listening 5x126s (FULL mode + 45s keep_alive + dual-track muxing)
     listen_wav = args.kit_dir / "stimuli/audio/listen_user_126s_16k.wav"
-    for i in range(1, 6):
+    if "t4" in sel_tasks:
+     for i in range(1, 6):
         cid = f"p{i}"
         out_mp4 = args.out_dir / f"listening_5x126s/{cid}.mp4"
         out_tel = args.out_dir / f"listening_5x126s/telemetry/{cid}.json"
@@ -546,62 +647,64 @@ async def async_main(args: argparse.Namespace) -> None:
         budget.charge(el_l * 2.0)
 
     # T5: Barge-In (1s / 2s / 5s, FULL mode)
-    bi_trials: list[TurnTelemetry] = []
-    trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
-    src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
-    if not src_int.is_file():
-        src_int = args.kit_dir / "stimuli/audio/e2e_zh_01.wav"
-    int_3s = slice_first_n_seconds_wav(src_int, args.out_dir / "barge_in/_interrupt_3s_zh.wav", 3.0)
-    for delay_s in (1.0, 2.0, 5.0):
-        cid = f"bargein_{int(delay_s)}s"
-        out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
-        trial_box: list[TurnTelemetry] = []
+    if "t5" in sel_tasks:
+     bi_trials: list[TurnTelemetry] = []
+     trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
+     src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
+     if not src_int.is_file():
+         src_int = args.kit_dir / "stimuli/audio/e2e_zh_01.wav"
+     int_3s = slice_first_n_seconds_wav(src_int, args.out_dir / "barge_in/_interrupt_3s_zh.wav", 3.0)
+     for delay_s in (1.0, 2.0, 5.0):
+         cid = f"bargein_{int(delay_s)}s"
+         out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
+         trial_box: list[TurnTelemetry] = []
 
-        async def _bi_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str]) -> None:
-            t_req, t_trig_end, _ = await stream_mic(trig_wav)
-            t_asst_onset = None
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline:
-                o = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_trig_end)
-                if o["t_rx_audio_onset_ms"] is not None:
-                    t_asst_onset = o["t_rx_audio_onset_ms"]
-                    break
-                await asyncio.sleep(0.1)
-            await asyncio.sleep(delay_s)
-            t_int_start, t_int_end, _ = await stream_mic(int_3s)
-            await asyncio.sleep(6.0)
-            t_clip_end = now_ms()
-            enc_bi = recorder.finalize_mp4(out_mp4, trim_start_ms=t_trig_end, trim_end_ms=t_clip_end)
-            m_bi = measure_bargein_from_rx(recorder.audio_chunks, t_int_start, t_int_end)
-            trial_box.append(TurnTelemetry(
-                case_id=cid, task="barge_in", system_id="heygen",
-                t_request_sent_ms=t_req, t_utterance_end_ms=t_trig_end,
-                t_first_audio_ms=t_asst_onset, chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"],
-                frame_pts_ms=enc_bi["unique_pts_ms"], av_drift_ms=enc_bi["av_drift_ms"],
-                bargein_delay_s=delay_s, t_interrupt_sent_ms=t_int_start,
-                t_interrupt_utterance_end_ms=t_int_end,
-                t_assistant_stop_ms=m_bi["t_assistant_stop_ms"],
-                t_next_reply_first_audio_ms=m_bi["t_next_reply_first_audio_ms"],
-                graceful=m_bi["graceful"], echo_self_trigger_count=m_bi["echo_self_trigger_count"],
-                notes="client_perceived_webrtc_stop",
-            ))
+         async def _bi_body(recorder: MediaStreamRecorder, stream_mic: Any, _tr: list[str]) -> None:
+             t_req, t_trig_end, _ = await stream_mic(trig_wav)
+             t_asst_onset = None
+             deadline = time.monotonic() + 8.0
+             while time.monotonic() < deadline:
+                 o = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_trig_end)
+                 if o["t_rx_audio_onset_ms"] is not None:
+                     t_asst_onset = o["t_rx_audio_onset_ms"]
+                     break
+                 await asyncio.sleep(0.1)
+             await asyncio.sleep(delay_s)
+             t_int_start, t_int_end, _ = await stream_mic(int_3s)
+             await asyncio.sleep(6.0)
+             t_clip_end = now_ms()
+             enc_bi = recorder.finalize_mp4(out_mp4, trim_start_ms=t_trig_end, trim_end_ms=t_clip_end)
+             m_bi = measure_bargein_from_rx(recorder.audio_chunks, t_int_start, t_int_end)
+             trial_box.append(TurnTelemetry(
+                 case_id=cid, task="barge_in", system_id="heygen",
+                 t_request_sent_ms=t_req, t_utterance_end_ms=t_trig_end,
+                 t_first_audio_ms=t_asst_onset, chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"],
+                 frame_pts_ms=enc_bi["unique_pts_ms"], av_drift_ms=enc_bi["av_drift_ms"],
+                 bargein_delay_s=delay_s, t_interrupt_sent_ms=t_int_start,
+                 t_interrupt_utterance_end_ms=t_int_end,
+                 t_assistant_stop_ms=m_bi["t_assistant_stop_ms"],
+                 t_next_reply_first_audio_ms=m_bi["t_next_reply_first_audio_ms"],
+                 graceful=m_bi["graceful"], echo_self_trigger_count=m_bi["echo_self_trigger_count"],
+                 notes="client_perceived_webrtc_stop",
+             ))
 
-        el_bi = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _bi_body)
-        budget.charge(el_bi * 2.0)
-        if trial_box:
-            bi_trials.append(trial_box[0])
-            ledger.mark_done(f"barge_in:{cid}", out_mp4, billed_est_s=el_bi * 2.0)
-    write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
+         el_bi = await run_full_mode_session(api_key, avatar_id, ctx_e2e, voice_id, "zh", ref_png, _bi_body)
+         budget.charge(el_bi * 2.0)
+         if trial_box:
+             bi_trials.append(trial_box[0])
+             ledger.mark_done(f"barge_in:{cid}", out_mp4, billed_est_s=el_bi * 2.0)
+     write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
 
     # T6: Long-180s (LITE WS + 45s keep_alive)
-    await run_lite_ws_batch(
-        api_key, avatar_id, False,
-        [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json")],
-        "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
-    )
+    if "t6" in sel_tasks:
+     await run_lite_ws_batch(
+         api_key, avatar_id, False,
+         [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json")],
+         "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
+     )
 
     # T3: StreamEval-55 in 2 batched sessions (1 LITE 24kHz speaking ~3 cr + 1 FULL silent listening ~18 cr = 21 cr!)
-    if args.tier == "full":
+    if args.tier == "full" and "t3" in sel_tasks:
         speaking, listening = load_streameval_cases(args.kit_dir)
         spk_batch = [
             (r["case_id"].replace(".", "_"), args.kit_dir / r["audio_relpaths"][0], args.out_dir / f"streameval_human55/{r['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{r['case_id'].replace('.', '_')}.json")
@@ -642,8 +745,10 @@ async def async_main(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="HeyGen LiveAvatar Headless Zero-Waste Runner")
-    ap.add_argument("--mode", choices=["sandbox", "smoke", "keepalive-gate", "prod"], default="sandbox")
+    ap.add_argument("--mode", choices=["sandbox", "smoke", "keepalive-gate", "prod", "sandbox-free-all"], default="sandbox")
     ap.add_argument("--tier", choices=["core", "full"], default="full")
+    ap.add_argument("--tasks", default="all", help="Comma-separated subset: t1,t2,t3,t4,t5,t6 or all")
+    ap.add_argument("--f2f-range", default="", help="Optional 1-indexed inclusive slice of F2F cases, e.g. 1-50")
     ap.add_argument("--avatar-mode", choices=["custom", "fixed"], default="custom")
     ap.add_argument("--kit-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)

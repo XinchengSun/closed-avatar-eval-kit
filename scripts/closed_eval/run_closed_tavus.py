@@ -78,12 +78,14 @@ def create_tavus_conversation(
     max_call_duration: int = 870,
     custom_greeting: str | None = None,
     conversational_context: str | None = None,
+    language: str = "multilingual",
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "replica_id": replica_id,
         "persona_id": persona_id,
         "properties": {
             "max_call_duration": max_call_duration,
+            "language": language,
             "enable_recording": False,
         },
     }
@@ -158,9 +160,14 @@ class TavusDailySession:
                 if isinstance(message, dict):
                     et = str(message.get("event_type") or "")
                     props = message.get("properties") or {}
-                    if "utterance" in et and props.get("role") in ("replica", "assistant"):
+                    # Capture final utterance (avoid repeating streaming incremental chunks)
+                    if et == "conversation.utterance" and props.get("role") in ("replica", "assistant"):
                         txt = str(props.get("speech") or props.get("text") or "").strip()
-                        if txt:
+                        if txt and (not parent.transcripts or parent.transcripts[-1] != txt):
+                            parent.transcripts.append(txt)
+                    elif "utterance" in et and "chunk" not in et and props.get("role") in ("replica", "assistant"):
+                        txt = str(props.get("speech") or props.get("text") or "").strip()
+                        if txt and (not parent.transcripts or parent.transcripts[-1] != txt):
                             parent.transcripts.append(txt)
 
         self.handler = _Handler()
@@ -207,6 +214,11 @@ class TavusDailySession:
         )
         if not joined.wait(timeout=timeout_s) or err_box:
             raise RuntimeError(f"Daily join failed: {err_box or 'timeout'}")
+        # Explicitly enable virtual mic after join (verified required for PAL Chinese/English STT!)
+        try:
+            self.client.update_inputs({"microphone": {"isEnabled": True, "settings": {"deviceId": "eval_mic"}}})
+        except Exception:
+            pass
         # Attach immediately if replica was already in the room before join completed
         try:
             parts = self.client.participants() or {}
@@ -336,6 +348,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Tavus CVI Phoenix/PAL Headless Zero-Waste Runner")
     ap.add_argument("--mode", choices=["smoke", "prod"], default="smoke")
     ap.add_argument("--tier", choices=["core", "full"], default="full")
+    ap.add_argument("--tasks", default="all", help="Comma-separated subset: t1,t2,t3,t4,t5,t6 or all (great for sharding across free accounts!)")
+    ap.add_argument("--f2f-range", default="", help="Optional 1-indexed inclusive slice of F2F cases, e.g. 1-25")
     ap.add_argument("--kit-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--max-budget-min", type=float, default=110.0)
@@ -372,65 +386,72 @@ def main() -> None:
     ref_png = args.out_dir / "ref_persona.png"
 
     # T1: Echo F2F (reused sessions < 810s; smoke runs 2 sequential clips in 1 session to verify 0 413/429!)
+    sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
     f2f_ids = ["F2F001", "F2F002"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
-    for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)):
-        print(f"[T1] Echo Session {s_idx + 1}: {len(batch_ids)} clips")
-        batch = [
-            (cid, args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav", args.out_dir / f"f2f_100/{cid}.mp4", args.out_dir / f"f2f_100/telemetry/{cid}.json")
-            for cid in batch_ids
-        ]
-        run_echo_batch(api_key, replica_id, echo_pid, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
+    if args.f2f_range and "-" in args.f2f_range:
+        lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
+        f2f_ids = f2f_ids[max(0, lo - 1):hi]
+    if "t1" in sel_tasks:
+        for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)):
+            print(f"[T1] Echo Session {s_idx + 1}: {len(batch_ids)} clips")
+            batch = [
+                (cid, args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav", args.out_dir / f"f2f_100/{cid}.mp4", args.out_dir / f"f2f_100/telemetry/{cid}.json")
+                for cid in batch_ids
+            ]
+            run_echo_batch(api_key, replica_id, echo_pid, batch, "f2f_passthrough", ref_png, net["wan_rtt_ms"], budget, ledger)
 
     # T2: E2E PAL conversation
     prompts = load_e2e_prompts(args.kit_dir, "zh")
     run_prompts = prompts[:1] if args.mode == "smoke" else prompts
-    conv = create_tavus_conversation(api_key, replica_id, pal_pid, max_call_duration=540, custom_greeting="")
-    sess = TavusDailySession(conv["conversation_url"], conv["conversation_id"])
-    t0 = time.monotonic()
-    log_path = args.out_dir / "e2e_conv/e2e_conv_log.jsonl"
-    try:
-        sess.join()
-        time.sleep(1.5)
-        for p in run_prompts:
-            cid = p["case_id"]
-            out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
-            out_tel = args.out_dir / f"e2e_conv/telemetry/{cid}.json"
-            if ledger.is_done(f"e2e:{cid}", out_mp4):
-                continue
-            sess.recorder.reset()
-            prev_n = len(sess.transcripts)
-            t_tx, t_utter_end, dur_s = sess.stream_user_mic_wav(args.kit_dir / p["audio_relpath"])
-            time.sleep(10.0)
-            t_end = now_ms()
-            onset = detect_warm_onset(sess.recorder.video_frames, sess.recorder.audio_chunks, t_utter_end)
-            enc = sess.recorder.finalize_mp4(out_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
-            reply_txt = " ".join(sess.transcripts[prev_n:]).strip()
-            tel = TurnTelemetry(
-                case_id=cid, task="e2e_conv", system_id="tavus",
-                t_request_sent_ms=t_tx, t_utterance_end_ms=t_utter_end,
-                t_first_audio_ms=onset["t_rx_audio_onset_ms"], t_first_video_ms=onset["t_lip_onset_ms"],
-                chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
-            )
-            out_tel.parent.mkdir(parents=True, exist_ok=True)
-            out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps({
-                    "case_id": cid, "prompt_text": p["text"], "assistant_text": reply_txt,
-                    "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
-                    "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
-                }, ensure_ascii=False) + "\n")
-            ledger.mark_done(f"e2e:{cid}", out_mp4, billed_est_s=dur_s + 10.0)
-    finally:
-        sess.close()
-        end_tavus_conversation(api_key, conv["conversation_id"])
-        budget.charge(time.monotonic() - t0)
+    if "t2" in sel_tasks:
+        conv = create_tavus_conversation(api_key, replica_id, pal_pid, max_call_duration=540, custom_greeting="")
+        sess = TavusDailySession(conv["conversation_url"], conv["conversation_id"])
+        t0 = time.monotonic()
+        log_path = args.out_dir / "e2e_conv/e2e_conv_log.jsonl"
+        try:
+            sess.join()
+            time.sleep(3.5)
+            for p in run_prompts:
+                cid = p["case_id"]
+                out_mp4 = args.out_dir / f"e2e_conv/{cid}.mp4"
+                out_tel = args.out_dir / f"e2e_conv/telemetry/{cid}.json"
+                if ledger.is_done(f"e2e:{cid}", out_mp4):
+                    continue
+                sess.recorder.reset()
+                prev_n = len(sess.transcripts)
+                t_tx, t_utter_end, dur_s = sess.stream_user_mic_wav(args.kit_dir / p["audio_relpath"])
+                time.sleep(10.0)
+                t_end = now_ms()
+                onset = detect_warm_onset(sess.recorder.video_frames, sess.recorder.audio_chunks, t_utter_end)
+                enc = sess.recorder.finalize_mp4(out_mp4, trim_start_ms=t_utter_end, trim_end_ms=t_end)
+                reply_txt = " ".join(sess.transcripts[prev_n:]).strip()
+                tel = TurnTelemetry(
+                    case_id=cid, task="e2e_conv", system_id="tavus",
+                    t_request_sent_ms=t_tx, t_utterance_end_ms=t_utter_end,
+                    t_first_audio_ms=onset["t_rx_audio_onset_ms"], t_first_video_ms=onset["t_lip_onset_ms"],
+                    chunk_s=None, wan_rtt_ms=net["wan_rtt_ms"], frame_pts_ms=enc["unique_pts_ms"], av_drift_ms=enc["av_drift_ms"],
+                )
+                out_tel.parent.mkdir(parents=True, exist_ok=True)
+                out_tel.write_text(json.dumps(tel.summarize(include_pts=False), indent=2), encoding="utf-8")
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(json.dumps({
+                        "case_id": cid, "prompt_text": p["text"], "assistant_text": reply_txt,
+                        "interrupted": False, "t_utterance_end_ms": round(t_utter_end, 2),
+                        "t_first_audio_ms": onset["t_rx_audio_onset_ms"],
+                    }, ensure_ascii=False) + "\n")
+                ledger.mark_done(f"e2e:{cid}", out_mp4, billed_est_s=dur_s + 10.0)
+        finally:
+            sess.close()
+            end_tavus_conversation(api_key, conv["conversation_id"])
+            budget.charge(time.monotonic() - t0)
 
     if args.mode == "smoke":
         print(f"[SMOKE PASS] Tavus Phase 0 completed! Total est billed: {ledger.total_billed_min()} min.")
         return
 
     # T4: Listening 5x126s (Full-Stack PAL silent listener, custom_greeting="", dual-track muxed)
-    for i in range(1, 6):
+    if "t4" in sel_tasks:
+      for i in range(1, 6):
         cid = f"p{i}"
         out_mp4 = args.out_dir / f"listening_5x126s/{cid}.mp4"
         out_tel = args.out_dir / f"listening_5x126s/telemetry/{cid}.json"
@@ -445,7 +466,7 @@ def main() -> None:
         tl0 = time.monotonic()
         try:
             sess_l.join()
-            time.sleep(1.5)
+            time.sleep(3.5)
             t_start, t_end, dur_s = sess_l.stream_user_mic_wav(wav_p)
             time.sleep(0.5)
             enc = sess_l.recorder.finalize_mp4(
@@ -468,13 +489,14 @@ def main() -> None:
             budget.charge(time.monotonic() - tl0)
 
     # T5: Barge-In (1s / 2s / 5s) via PAL Full-Stack VirtualMicrophoneDevice
-    bi_trials: list[TurnTelemetry] = []
-    trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
-    src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
-    if not src_int.is_file():
-        src_int = args.kit_dir / "stimuli/audio/e2e_zh_01.wav"
-    int_3s = slice_first_n_seconds_wav(src_int, args.out_dir / "barge_in/_interrupt_3s_zh.wav", 3.0)
-    for delay_s in (1.0, 2.0, 5.0):
+    if "t5" in sel_tasks:
+      bi_trials: list[TurnTelemetry] = []
+      trig_wav = args.kit_dir / "stimuli/audio/bargein_trigger_30s_zh_16k.wav"
+      src_int = args.kit_dir / "stimuli/audio/zh_15s_16k.wav"
+      if not src_int.is_file():
+          src_int = args.kit_dir / "stimuli/audio/e2e_zh_01.wav"
+      int_3s = slice_first_n_seconds_wav(src_int, args.out_dir / "barge_in/_interrupt_3s_zh.wav", 3.0)
+      for delay_s in (1.0, 2.0, 5.0):
         cid = f"bargein_{int(delay_s)}s"
         out_mp4 = args.out_dir / f"barge_in/{cid}.mp4"
         conv_bi = create_tavus_conversation(api_key, replica_id, pal_pid, max_call_duration=180, custom_greeting="")
@@ -482,7 +504,7 @@ def main() -> None:
         tbi0 = time.monotonic()
         try:
             sess_bi.join()
-            time.sleep(1.5)
+            time.sleep(3.5)
             t_req, t_trig_end, _ = sess_bi.stream_user_mic_wav(trig_wav)
             t_asst_onset = None
             deadline = time.monotonic() + 8.0
@@ -515,17 +537,18 @@ def main() -> None:
             sess_bi.close()
             end_tavus_conversation(api_key, conv_bi["conversation_id"])
             budget.charge(time.monotonic() - tbi0)
-    write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
+      write_bargein_report(args.out_dir / "barge_in/barge_in_report.json", bi_trials)
 
     # T6: Long-180s Echo
-    run_echo_batch(
+    if "t6" in sel_tasks:
+      run_echo_batch(
         api_key, replica_id, echo_pid,
         [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json")],
         "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
-    )
+      )
 
     # T3: StreamEval-55 in 2 batched sessions (1 Echo speaking + 1 PAL silent listening) -> defeats 30s floor!
-    if args.tier == "full":
+    if args.tier == "full" and "t3" in sel_tasks:
         speaking, listening = load_streameval_cases(args.kit_dir)
         spk_batch = [
             (r["case_id"].replace(".", "_"), args.kit_dir / r["audio_relpaths"][0], args.out_dir / f"streameval_human55/{r['case_id'].replace('.', '_')}.mp4", args.out_dir / f"streameval_human55/telemetry/{r['case_id'].replace('.', '_')}.json")
