@@ -55,6 +55,7 @@ from common_recorder import (  # noqa: E402
     detect_warm_onset,
     init_submission_skeleton,
     load_e2e_prompts,
+    load_f2f_durations,
     load_f2f_ids,
     load_streameval_cases,
     measure_bargein_from_rx,
@@ -396,7 +397,8 @@ def run_echo_batch(
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001", "F2F002"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
-    f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)
+    f2f_cap_s = 120.0 if args.tier == "compact" else 660.0
+    f2f_sessions = chunk_cases_by_duration(load_f2f_durations(args.kit_dir, f2f_ids), max_session_s=f2f_cap_s, gap_s=3.0, warmup_overhead_s=14.0)
     se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "tavus",
@@ -469,7 +471,8 @@ def main() -> None:
         lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
         f2f_ids = f2f_ids[max(0, lo - 1):hi]
     if "t1" in sel_tasks:
-        for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=660.0)):
+        cap_s = 120.0 if args.tier == "compact" else 660.0
+        for s_idx, batch_ids in enumerate(chunk_cases_by_duration(load_f2f_durations(args.kit_dir, f2f_ids), max_session_s=cap_s, gap_s=3.0, warmup_overhead_s=14.0)):
             print(f"[T1] Echo Session {s_idx + 1}: {len(batch_ids)} clips")
             batch = [
                 (cid, args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav", args.out_dir / f"f2f_100/{cid}.mp4", args.out_dir / f"f2f_100/telemetry/{cid}.json")

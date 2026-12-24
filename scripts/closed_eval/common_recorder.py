@@ -643,6 +643,42 @@ class BudgetGuard:
             )
 
 
+def get_wav_duration_s(wav_path: Path, fallback_s: float = 25.0) -> float:
+    """Return exact duration in seconds from a local WAV header, or fallback_s if absent."""
+    try:
+        if wav_path.is_file():
+            with wave.open(str(wav_path), "rb") as w:
+                sr = w.getframerate()
+                if sr > 0:
+                    return w.getnframes() / float(sr)
+    except Exception:
+        pass
+    return fallback_s
+
+
+def load_f2f_durations(kit_dir: Path, case_ids: list[str]) -> list[tuple[str, float]]:
+    """Return (case_id, exact_duration_s) using local WAVs or f2f_100_case_manifest.json (never a fixed 22s guess)."""
+    manifest_durs: dict[str, float] = {}
+    mp = kit_dir / "manifests/f2f_100_case_manifest.json"
+    if mp.is_file():
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            rows = raw.get("cases", raw) if isinstance(raw, dict) else raw
+            for r in rows:
+                cid = r.get("case_id")
+                d = r.get("duration_s") or r.get("audio_duration_s")
+                if cid and d:
+                    manifest_durs[str(cid)] = float(d)
+        except Exception:
+            pass
+    out: list[tuple[str, float]] = []
+    for cid in case_ids:
+        wp = kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav"
+        dur = get_wav_duration_s(wp, fallback_s=manifest_durs.get(cid, 28.0))
+        out.append((cid, dur))
+    return out
+
+
 def chunk_cases_by_duration(
     items: list[tuple[str, float]],
     max_session_s: float,

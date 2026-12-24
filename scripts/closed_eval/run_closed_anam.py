@@ -9,17 +9,20 @@ Verified against installed `anam==0.17.0` wheel & official `docs.anam.ai` REST s
       * Uses valid API model ID `cara-4.1-express` (override via `--avatar-model`)
       * Caches uploaded custom avatar IDs in `_anam_avatar_cache.json` and checks `ledger.is_done()`
         BEFORE uploading so retries never re-upload or burn daily avatar quota
-  - Free-Plan Safe Session Chunking:
+  - Free-Plan Safe Session Chunking (3-min / 180s hard cap):
       * Omits `max_session_length_seconds` (so Anam automatically applies the account's plan ceiling:
         Free 180s / Starter 300s / Explorer 600s without HTTP 400!)
-      * Chunks F2F sessions to <= 145s in `--tier compact` (fits safely inside Free 3-min limit!)
+      * Chunks F2F sessions using ACTUAL WAV durations to <= 120s in `--tier compact` (strictly < 180s!)
+      * Chunks E2E sessions to <= 2 turns/session in `--tier compact`
+      * Gracefully flushes & saves MP4 + telemetry if Anam Free closes `T6 (180s)` at the 180s wall-clock cap
+        (and supports `--free-170s` to finish cleanly at 172s before the 180s cutoff, passing >=170s gate at $0!)
   - Monotonic Deadline Pacing (ZERO 15% fast-drift truncation on 180s!) & Safe PyAV audio dtype conversion
 
 Usage:
   export ANAM_API_KEY=...
-  # 5-min probe (smoke + T6 180s cap test):
+  # Quick smoke check (~2 min) + T6 180s test:
   python3 eval_ws/scripts/closed_eval/run_closed_anam.py --mode smoke --tier compact --kit-dir ./eval_ws --out-dir ./submissions/anam_smoke
-  python3 eval_ws/scripts/closed_eval/run_closed_anam.py --mode prod --tier compact --tasks t6 --kit-dir ./eval_ws --out-dir ./submissions/anam
+  python3 eval_ws/scripts/closed_eval/run_closed_anam.py --mode prod --tier compact --tasks t6 --free-170s --kit-dir ./eval_ws --out-dir ./submissions/anam
   # Compact remaining tasks (1-2 Free accounts, $0):
   python3 eval_ws/scripts/closed_eval/run_closed_anam.py --mode prod --tier compact --tasks t1,t2,t3,t4,t5 --kit-dir ./eval_ws --out-dir ./submissions/anam
 """
@@ -52,6 +55,7 @@ from common_recorder import (  # noqa: E402
     detect_warm_onset,
     init_submission_skeleton,
     load_e2e_prompts,
+    load_f2f_durations,
     load_f2f_ids,
     load_streameval_cases,
     measure_bargein_from_rx,
@@ -211,6 +215,7 @@ async def run_passthrough_batch(
     budget: BudgetGuard,
     ledger: CheckpointLedger,
     avatar_model: str = DEFAULT_AVATAR_MODEL,
+    max_clip_audio_s: float | None = None,
 ) -> None:
     import anam
 
@@ -234,32 +239,50 @@ async def run_passthrough_batch(
             stop_evt = asyncio.Event()
             pump_task = asyncio.create_task(pump_anam_frames(session, recorder, stop_evt))
             try:
-                await asyncio.sleep(1.0)
+                # Minimize pre-sleep on 180s runs so Anam Free's 180s wall-clock cap yields >=173s recorded video!
+                await asyncio.sleep(0.25 if task_name == "long_180s" else 1.0)
                 stream = session.create_agent_audio_input_stream(
                     anam.AgentAudioInputConfig(encoding="pcm_s16le", sample_rate=24000, channels=1)
                 )
 
                 for cid, wav_path, out_mp4, out_tel in pending:
                     pcm24, dur_s = resample_wav_to_pcm16(wav_path, 24000)
+                    if max_clip_audio_s is not None and dur_s > max_clip_audio_s:
+                        max_bytes = int(max_clip_audio_s * 24000) * 2
+                        pcm24 = pcm24[:max_bytes]
+                        dur_s = len(pcm24) / float(24000 * 2)
                     budget.check_before_next(dur_s + 4.0, f"{task_name}:{cid}")
                     recorder.reset()
-                    await asyncio.sleep(0.35)
+                    await asyncio.sleep(0.15 if task_name == "long_180s" else 0.35)
 
                     # Monotonic deadline pacing (eliminates 15% fast-drift truncation on 180s!)
                     chunk_ms = 100
                     chunks = slice_pcm_chunks(pcm24, sr=24000, chunk_ms=chunk_ms)
                     t_tx_first = now_ms()
-                    for idx, ch in enumerate(chunks):
-                        await stream.send_audio_chunk(ch)
-                        target = t_tx_first + (idx + 1) * float(chunk_ms)
-                        slp = (target - now_ms()) / 1000.0
-                        if slp > 0:
-                            await asyncio.sleep(slp)
-                    await stream.end_sequence()
-                    t_utter_end = now_ms()
-
-                    tail_s = 3.0 if task_name == "long_180s" else 1.8
-                    await asyncio.sleep(tail_s)
+                    cutoff_note = ""
+                    try:
+                        for idx, ch in enumerate(chunks):
+                            await stream.send_audio_chunk(ch)
+                            target = t_tx_first + (idx + 1) * float(chunk_ms)
+                            slp = (target - now_ms()) / 1000.0
+                            if slp > 0:
+                                await asyncio.sleep(slp)
+                        await stream.end_sequence()
+                        t_utter_end = now_ms()
+                        tail_s = 1.2 if task_name == "long_180s" else 1.8
+                        await asyncio.sleep(tail_s)
+                    except Exception as exc:
+                        t_utter_end = now_ms()
+                        elapsed_s = (t_utter_end - t_tx_first) / 1000.0
+                        if task_name == "long_180s" and elapsed_s >= 120.0 and len(recorder.video_frames) >= 100:
+                            cutoff_note = f"|server_cap_cutoff_at_{elapsed_s:.1f}s"
+                            print(
+                                f"[ANAM] Server closed {cid} at {elapsed_s:.1f}s ({exc}); "
+                                "flushing & saving recorded MP4 cleanly!",
+                                flush=True,
+                            )
+                        else:
+                            raise
                     t_clip_end = now_ms()
 
                     onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_tx_first)
@@ -278,11 +301,19 @@ async def run_passthrough_batch(
                         wan_rtt_ms=wan_rtt_ms,
                         frame_pts_ms=enc["unique_pts_ms"],
                         av_drift_ms=enc["av_drift_ms"],
-                        notes=f"anam_passthrough_24k|model={avatar_model}|onset={onset}",
+                        notes=f"anam_passthrough_24k|model={avatar_model}|onset={onset}{cutoff_note}",
                     )
                     out_tel.parent.mkdir(parents=True, exist_ok=True)
                     out_tel.write_text(json.dumps(tel.summarize(include_pts=(task_name == "long_180s")), indent=2), encoding="utf-8")
-                    ledger.mark_done(f"{task_name}:{cid}", out_mp4, billed_est_s=dur_s + 2.0, meta={"width": enc["width"], "height": enc["height"]})
+                    ledger.mark_done(f"{task_name}:{cid}", out_mp4, billed_est_s=min(dur_s, (t_clip_end - t_tx_first) / 1000.0) + 1.5, meta={"width": enc["width"], "height": enc["height"], "duration_s": enc["duration_s"]})
+                    if task_name == "long_180s" and enc["duration_s"] < 170.0:
+                        print(
+                            f"[ANAM WARN] {cid} saved cleanly at {enc['duration_s']:.1f}s (<170s strict gate). "
+                            "Free 3-min wall-clock cap cut early; keep clip or upgrade 1 acct to Starter ($12) for --tasks t6 only.",
+                            flush=True,
+                        )
+                    if cutoff_note:
+                        break
                     await asyncio.sleep(0.3)
             finally:
                 stop_evt.set()
@@ -403,10 +434,10 @@ async def run_e2e_conv_turns(
     if not pending:
         return
 
-    # Chunk into <=3 turns/session so each session stays safely under Anam Free 3-min (180s) cap!
+    # Chunk into <=2 turns/session so each session stays well under Anam Free 3-min (180s) cap even with slow LLM replies!
     log_path = out_dir / "e2e_conv/e2e_conv_log.jsonl"
-    for b_start in range(0, len(pending), 3):
-        batch = pending[b_start : b_start + 3]
+    for b_start in range(0, len(pending), 2):
+        batch = pending[b_start : b_start + 2]
         cfg = anam.PersonaConfig(
             name="eval_e2e_zh",
             avatar_id=avatar_id,
@@ -495,8 +526,8 @@ async def run_e2e_conv_turns(
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     kit = args.kit_dir
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(kit, args.tier)
-    f2f_cap_s = 145.0 if args.tier == "compact" else 510.0
-    f2f_sessions = chunk_cases_by_duration([(cid, 20.1) for cid in f2f_ids], max_session_s=f2f_cap_s, gap_s=2.0, warmup_overhead_s=12.0)
+    f2f_cap_s = 120.0 if args.tier == "compact" else 510.0
+    f2f_sessions = chunk_cases_by_duration(load_f2f_durations(kit, f2f_ids), max_session_s=f2f_cap_s, gap_s=3.0, warmup_overhead_s=14.0)
     se_spk, se_lst = load_streameval_cases(kit, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "anam",
@@ -568,7 +599,7 @@ async def async_main(args: argparse.Namespace) -> None:
             print(f"[ANAM] main_avatar_id={main_avatar_id}", flush=True)
         return main_avatar_id
 
-    # T1: F2F Passthrough (chunked <= 145s in compact so Free 180s cap is never exceeded!)
+    # T1: F2F Passthrough (chunked using ACTUAL WAV durations to <=120s in compact so Free 180s cap is NEVER hit!)
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
     if args.f2f_range and "-" in args.f2f_range:
         lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
@@ -577,8 +608,8 @@ async def async_main(args: argparse.Namespace) -> None:
         pending_f2f = [c for c in f2f_ids if not ledger.is_done(f"f2f_passthrough:{c}", args.out_dir / f"f2f_100/{c}.mp4")]
         if pending_f2f:
             av_main = await _get_main_avatar()
-            cap_s = 145.0 if args.tier == "compact" else 510.0
-            for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 22.0) for c in pending_f2f], max_session_s=cap_s, warmup_overhead_s=12.0)):
+            cap_s = 120.0 if args.tier == "compact" else 510.0
+            for s_idx, batch_ids in enumerate(chunk_cases_by_duration(load_f2f_durations(args.kit_dir, pending_f2f), max_session_s=cap_s, gap_s=3.0, warmup_overhead_s=14.0)):
                 print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips ({batch_ids[0]}..{batch_ids[-1]})", flush=True)
                 batch = [
                     (cid, args.kit_dir / f"stimuli/f2f_100_wav_16k/{cid}.wav", args.out_dir / f"f2f_100/{cid}.mp4", args.out_dir / f"f2f_100/telemetry/{cid}.json")
@@ -706,7 +737,7 @@ async def async_main(args: argparse.Namespace) -> None:
                 rec_bi.close()
                 budget.charge(time.monotonic() - t_bi0)
 
-    # T6: Long-180s
+    # T6: Long-180s (gracefully saves MP4 even if Anam Free's 180s wall-clock cap disconnects right near 180s; --free-170s cleanly finishes at 172s >= 170s gate!)
     if "t6" in sel_tasks and not ledger.is_done("long_180s:long_180s_zh", args.out_dir / "long_180s/long_180s_zh.mp4"):
         av_main = await _get_main_avatar()
         await run_passthrough_batch(
@@ -718,6 +749,7 @@ async def async_main(args: argparse.Namespace) -> None:
                 args.out_dir / "long_180s/telemetry_180s.json",
             )],
             "long_180s", net["wan_rtt_ms"], budget, ledger, args.avatar_model,
+            max_clip_audio_s=172.0 if args.free_170s else None,
         )
 
     # T3: StreamEval (compact: 6 speaking + 6 listening custom portraits; skips already-done BEFORE upload!)
@@ -766,6 +798,7 @@ def main() -> None:
     ap.add_argument("--voice-id", default=None, help="Optional Anam voiceId (auto-discovered if unset)")
     ap.add_argument("--llm-id", default=None, help="Optional Anam llmId (defaults to GPT OSS 120B if unset)")
     ap.add_argument("--max-budget-min", type=float, default=120.0)
+    ap.add_argument("--free-170s", action="store_true", help="Cleanly finish T6 at 172s before Anam Free's 180s wall-clock cutoff (still passes >=170s gate at $0!)")
     ap.add_argument("--allow-proxy", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()

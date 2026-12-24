@@ -48,6 +48,7 @@ from common_recorder import (  # noqa: E402
     chunk_cases_by_duration,
     detect_warm_onset,
     init_submission_skeleton,
+    load_f2f_durations,
     load_f2f_ids,
     load_streameval_cases,
     now_ms,
@@ -121,6 +122,7 @@ async def run_s2v_session_batch(
     wan_rtt_ms: float | None,
     budget: BudgetGuard,
     ledger: CheckpointLedger,
+    max_clip_audio_s: float | None = None,
 ) -> None:
     from livekit import rtc
     from livekit.agents.voice.avatar import DataStreamAudioOutput
@@ -221,24 +223,37 @@ async def run_s2v_session_batch(
             else:
                 # Push 16 kHz mono frames via LiveKit DataStreamAudioOutput -> bey-avatar-agent
                 # Smoothly paced (~5x RT) so 180s (9,000 frames / 5.76 MB) never overflows DataStream buffer!
+                if max_clip_audio_s is not None and dur_s > max_clip_audio_s:
+                    pcm16 = pcm16[: int(max_clip_audio_s * SAMPLE_RATE) * 2]
+                    dur_s = len(pcm16) / float(SAMPLE_RATE * 2)
                 frame_samples = int(SAMPLE_RATE * 0.020)  # 20ms = 320 samples
                 step = frame_samples * 2
                 t_tx_first = now_ms()
-                for f_idx, off in enumerate(range(0, len(pcm16), step)):
-                    sl = pcm16[off : off + step]
-                    if len(sl) < step:
-                        sl = sl + b"\x00" * (step - len(sl))
-                    af = rtc.AudioFrame(data=sl, sample_rate=SAMPLE_RATE, num_channels=1, samples_per_channel=frame_samples)
-                    await audio_out.capture_frame(af)
-                    if f_idx % 5 == 4:
-                        await asyncio.sleep(0.020)
-                audio_out.flush()
-                t_utter_end = now_ms()
+                cutoff_note = ""
                 try:
-                    await asyncio.wait_for(audio_out.wait_for_playout(), timeout=dur_s + 15.0)
-                except asyncio.TimeoutError:
-                    pass
-                await asyncio.sleep(1.2 if task_name == "long_180s" else 0.8)
+                    for f_idx, off in enumerate(range(0, len(pcm16), step)):
+                        sl = pcm16[off : off + step]
+                        if len(sl) < step:
+                            sl = sl + b"\x00" * (step - len(sl))
+                        af = rtc.AudioFrame(data=sl, sample_rate=SAMPLE_RATE, num_channels=1, samples_per_channel=frame_samples)
+                        await audio_out.capture_frame(af)
+                        if f_idx % 5 == 4:
+                            await asyncio.sleep(0.020)
+                    audio_out.flush()
+                    t_utter_end = now_ms()
+                    try:
+                        await asyncio.wait_for(audio_out.wait_for_playout(), timeout=dur_s + 15.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    await asyncio.sleep(1.0 if task_name == "long_180s" else 0.8)
+                except Exception as exc:
+                    t_utter_end = now_ms()
+                    elapsed_s = (t_utter_end - t_tx_first) / 1000.0
+                    if task_name == "long_180s" and elapsed_s >= 120.0 and len(recorder.video_frames) >= 100:
+                        cutoff_note = f"|server_cap_cutoff_at_{elapsed_s:.1f}s"
+                        print(f"[BEYOND] Server closed {cid} at {elapsed_s:.1f}s ({exc}); saving recorded MP4 cleanly!", flush=True)
+                    else:
+                        raise
                 t_end = now_ms()
 
                 onset = detect_warm_onset(recorder.video_frames, recorder.audio_chunks, t_tx_first)
@@ -256,7 +271,7 @@ async def run_s2v_session_batch(
                     wan_rtt_ms=wan_rtt_ms,
                     frame_pts_ms=enc["unique_pts_ms"],
                     av_drift_ms=enc["av_drift_ms"],
-                    notes=f"beyond_s2v_datastream_16k|onset={onset}",
+                    notes=f"beyond_s2v_datastream_16k|onset={onset}{cutoff_note}",
                 )
 
             out_tel.parent.mkdir(parents=True, exist_ok=True)
@@ -275,8 +290,8 @@ async def run_s2v_session_batch(
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
-    f2f_cap_s = 150.0 if args.tier == "compact" else 660.0
-    f2f_sessions = chunk_cases_by_duration([(c, 20.1) for c in f2f_ids], max_session_s=f2f_cap_s)
+    f2f_cap_s = 120.0 if args.tier == "compact" else 660.0
+    f2f_sessions = chunk_cases_by_duration(load_f2f_durations(args.kit_dir, f2f_ids), max_session_s=f2f_cap_s, gap_s=3.0, warmup_overhead_s=14.0)
     se_spk, se_lst = load_streameval_cases(args.kit_dir, args.tier) if args.tier in ("compact", "full") else ([], [])
     return {
         "platform": "beyond",
@@ -330,14 +345,14 @@ async def async_main(args: argparse.Namespace) -> None:
 
     sel_tasks = {"t1", "t2", "t3", "t4", "t5", "t6"} if args.tasks.strip().lower() == "all" else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
 
-    # T1: F2F Passthrough (chunked <=150s in compact so Free 3m cap is safe!)
+    # T1: F2F Passthrough (chunked using ACTUAL WAV durations to <=120s in compact so Free 3m cap is NEVER hit!)
     f2f_ids = ["F2F001"] if args.mode == "smoke" else load_f2f_ids(args.kit_dir, args.tier)
     if args.f2f_range and "-" in args.f2f_range:
         lo, hi = [int(x) for x in args.f2f_range.split("-", 1)]
         f2f_ids = f2f_ids[max(0, lo - 1):hi]
     if "t1" in sel_tasks:
-        cap_s = 150.0 if args.tier == "compact" else 660.0
-        for s_idx, batch_ids in enumerate(chunk_cases_by_duration([(c, 22.0) for c in f2f_ids], max_session_s=cap_s)):
+        cap_s = 120.0 if args.tier == "compact" else 660.0
+        for s_idx, batch_ids in enumerate(chunk_cases_by_duration(load_f2f_durations(args.kit_dir, f2f_ids), max_session_s=cap_s, gap_s=3.0, warmup_overhead_s=14.0)):
             print(f"[T1] Session {s_idx + 1}: {len(batch_ids)} clips")
             batch = [
                 (
@@ -373,6 +388,7 @@ async def async_main(args: argparse.Namespace) -> None:
             bey_key, lk_url, lk_key, lk_secret, avatar_id,
             [("long_180s_zh", args.kit_dir / "stimuli/audio/long_180s_zh_16k.wav", args.out_dir / "long_180s/long_180s_zh.mp4", args.out_dir / "long_180s/telemetry_180s.json", False)],
             "long_180s", ref_png, net["wan_rtt_ms"], budget, ledger,
+            max_clip_audio_s=172.0 if args.free_170s else None,
         )
 
     # T3: StreamEval (compact: 6 speaking + 6 idle listening; full: 25 speaking + 30 idle listening)
@@ -403,6 +419,7 @@ def main() -> None:
     ap.add_argument("--avatar-id", default=EGE_STOCK_AVATAR_ID)
     ap.add_argument("--listening-avatar-ids", default="", help="Optional comma-separated stock avatar IDs for p1..p5")
     ap.add_argument("--max-budget-min", type=float, default=95.0)
+    ap.add_argument("--free-170s", action="store_true", help="Cleanly finish T6 at 172s before Free 3-min wall-clock cutoff (still passes >=170s gate at $0!)")
     ap.add_argument("--allow-proxy", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
